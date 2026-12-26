@@ -50,7 +50,11 @@ look 9-opened
 press 'keystroke return'
 press 'keystroke "q" using command down'
 look 10-quit
-kill -0 $app
+if ! kill -0 $app 2> /dev/null; then
+  wait $app && code=0 || code=$?
+  echo "it is gone, with $code, instead of asking first"
+  exit 1
+fi
 # keeps editing, takes the change back, and then there is nothing to ask
 press 'keystroke return'
 press 'keystroke "z" using command down'

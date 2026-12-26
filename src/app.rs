@@ -921,15 +921,28 @@ impl App {
                 self.follow_picture(&ctx);
                 let shape = self.screen.as_ref().and_then(Screen::shape);
                 let words = self.text.open;
+                let asks = words && self.asks();
                 if shape.is_some() || words {
-                    let most = shape.filter(|_| !words).map_or(f32::MAX, |s| (room.x - 24.0) / s + 14.0).min(room.y - 120.0);
-                    Panel::top(if words { "words" } else { "picture" })
-                        .resizable(true)
-                        .default_size((room.y * if words { 0.6 } else { 0.54 }).min(most))
-                        .size_range(60f32.min(most)..=most)
-                        .frame(bar(t.bg))
-                        .show_separator_line(false)
-                        .show(ui, |ui| self.stage(ui, shape));
+                    let most = shape.filter(|_| !words).map_or(f32::MAX, |s| (room.x - 24.0) / s + 14.0);
+                    let most = most.min(room.y - if asks { 60.0 } else { 120.0 });
+                    let tall = match (asks, words) {
+                        (true, _) if room.x < 620.0 => (room.y * 0.6).max(290.0),
+                        (_, true) => room.y * 0.6,
+                        _ => room.y * 0.54,
+                    };
+                    Panel::top(if asks {
+                        "questions"
+                    } else if words {
+                        "words"
+                    } else {
+                        "picture"
+                    })
+                    .resizable(true)
+                    .default_size(tall.min(most))
+                    .size_range(60f32.min(most)..=most)
+                    .frame(bar(t.bg))
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.stage(ui, shape));
                 }
             }
             if room.y <= 240.0 && self.text.open {
@@ -1389,6 +1402,11 @@ impl App {
         }
     }
 
+    /// it needs to know something before it can write down what is said
+    fn asks(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| self.text.asks(d, self.listener.as_ref()))
+    }
+
     /// the picture, the words, or both
     fn stage(&mut self, ui: &mut Ui, shape: Option<f32>) {
         let full = ui.available_rect_before_wrap();
@@ -1399,10 +1417,12 @@ impl App {
         let room = Rect::from_min_max(full.min, full.max - vec2(0.0, 14.0));
         let (mut left, mut right) = (room, room);
         let wide = room.width() > 600.0;
-        let asks = self.doc.as_ref().is_some_and(|d| self.text.asks(d, self.listener.as_ref()));
-        if let Some(shape) = shape.filter(|_| wide || !self.text.open || !asks) {
+        let beside = |shape: f32| (room.height() * shape).min(room.width() * 0.5);
+        // the questions need the room more than the picture does
+        let fits = |shape: f32| wide && (room.height() > self.text.tall() || room.width() - beside(shape) > 600.0);
+        if let Some(shape) = shape.filter(|s| !self.text.open || !self.asks() || fits(*s)) {
             if self.text.open && wide {
-                left.max.x = left.left() + (room.height() * shape).min(room.width() * 0.5);
+                left.max.x = left.left() + beside(shape);
                 right.min.x = left.right() + 12.0;
             } else if self.text.open {
                 left.max.y = left.top() + (room.width() / shape).min(room.height() * 0.45);

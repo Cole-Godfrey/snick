@@ -104,13 +104,21 @@ impl Text {
         hit.or(inside(foot, &mut |ui| self.foot(ui, t, d, listener)))
     }
 
+    /// how much room the questions need when they are not next to each other
+    pub fn tall(&self) -> f32 {
+        if platform::has_model(self.choice) { 225.0 } else { 270.0 }
+    }
+
     /// what somebody needs to know and to pick before it starts
     fn questions(&mut self, ui: &mut Ui, t: &Theme, d: &Doc) -> Option<Hit> {
         let mut hit = None;
-        let wide = ui.available_width().min(330.0);
+        // next to each other when there is not enough room below
+        let low = ui.available_height() < self.tall() && ui.available_width() > 560.0;
+        let wide = ui.available_width().min(if low { 640.0 } else { 330.0 });
         let side = (ui.available_width() - wide) / 2.0;
         ScrollArea::vertical().id_salt("questions").auto_shrink(false).show(ui, |ui| {
-            let was = ui.ctx().data(|m| m.get_temp::<f32>(ui.scope_id())).unwrap_or(230.0);
+            let id = ui.scope_id().with(low);
+            let was = ui.ctx().data(|m| m.get_temp::<f32>(id)).unwrap_or(230.0);
             ui.add_space(((ui.available_height() - was) / 2.0).max(10.0));
             let top = ui.cursor().top();
             ui.horizontal(|ui| {
@@ -118,35 +126,68 @@ impl Text {
                 ui.vertical(|ui| {
                     ui.set_width(wide);
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.label(RichText::new("write down what is said").font(FontId::new(17.0, theme::bold())));
-                    let what = if d.sel.is_some() { "only what you selected. " } else { "" };
-                    let text = format!("{what}then you can cut by deleting words, and save the text or subtitles.");
-                    ui.label(RichText::new(text).size(13.0).color(t.soft));
-                    ui.add_space(2.0);
-                    w::choose(ui, t, &mut self.choice.english, &[(true, "english"), (false, "another language")]);
-                    w::choose(ui, t, &mut self.choice.careful, &[(false, "quick"), (true, "more exact")]);
-                    if !platform::has_model(self.choice) {
-                        let mb = self.choice.mb();
-                        let text = format!("this needs a speech model, which comes from hugging face once ({mb} mb). what you opened stays on this computer.");
-                        ui.label(RichText::new(text).size(12.0).color(t.faint));
+                    if low {
+                        ui.spacing_mut().item_spacing.x = 28.0;
+                        ui.columns_const(|[left, right]| {
+                            left.with_layout(egui::Layout::top_down(Align::LEFT), |ui| {
+                                self.about(ui, t, d);
+                                self.cost(ui, t);
+                            });
+                            self.choices(right, t);
+                            right.add_space(2.0);
+                            hit = self.start(right, t, d);
+                        });
+                    } else {
+                        self.about(ui, t, d);
+                        ui.add_space(2.0);
+                        self.choices(ui, t);
+                        self.cost(ui, t);
+                        ui.add_space(2.0);
+                        hit = self.start(ui, t, d);
                     }
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        if w::button(ui, t, icons::CHAT_TEXT, "write it down", true).clicked() {
-                            self.again = false;
-                            hit = Some(Hit::Listen);
-                        }
-                        if w::button(ui, t, "", "not now", false).clicked() {
-                            self.again = false;
-                            hit = d.script.is_empty().then_some(Hit::Close);
-                        }
-                    });
                 });
             });
             let tall = ui.min_rect().bottom() - top;
             if (tall - was).abs() > 0.5 {
-                ui.ctx().data_mut(|m| m.insert_temp(ui.scope_id(), tall));
+                ui.ctx().data_mut(|m| m.insert_temp(id, tall));
                 ui.ctx().request_repaint();
+            }
+        });
+        hit
+    }
+
+    fn about(&self, ui: &mut Ui, t: &Theme, d: &Doc) {
+        ui.label(RichText::new("write down what is said").font(FontId::new(17.0, theme::bold())));
+        let what = if d.sel.is_some() { "only what you selected. " } else { "" };
+        let text = format!("{what}then you can cut by deleting words, and save the text or subtitles.");
+        ui.label(RichText::new(text).size(13.0).color(t.soft));
+    }
+
+    fn choices(&mut self, ui: &mut Ui, t: &Theme) {
+        w::choose(ui, t, &mut self.choice.english, &[(true, "english"), (false, "another language")]);
+        w::choose(ui, t, &mut self.choice.careful, &[(false, "quick"), (true, "more exact")]);
+    }
+
+    fn cost(&self, ui: &mut Ui, t: &Theme) {
+        if !platform::has_model(self.choice) {
+            let mb = self.choice.mb();
+            let text =
+                format!("this needs a speech model, which comes from hugging face once ({mb} mb). what you opened stays on this computer.");
+            ui.label(RichText::new(text).size(12.0).color(t.faint));
+        }
+    }
+
+    fn start(&mut self, ui: &mut Ui, t: &Theme, d: &Doc) -> Option<Hit> {
+        let mut hit = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if w::button(ui, t, icons::CHAT_TEXT, "write it down", true).clicked() {
+                self.again = false;
+                hit = Some(Hit::Listen);
+            }
+            if w::button(ui, t, "", "not now", false).clicked() {
+                self.again = false;
+                hit = d.script.is_empty().then_some(Hit::Close);
             }
         });
         hit

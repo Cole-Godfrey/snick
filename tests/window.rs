@@ -545,6 +545,20 @@ fn with_words(t: &mut Test, text: &str) {
 }
 
 #[test]
+fn questions_fit_into_small_windows() {
+    for (x, y) in [(1180.0, 720.0), (1000.0, 525.0), (760.0, 560.0), (560.0, 560.0), (390.0, 700.0)] {
+        let mut t = Test::new();
+        t.0.set_size(vec2(x, y));
+        t.load("talk.wav", 8);
+        t.key(Modifiers::NONE, Key::W);
+        t.0.run_steps(30);
+        let start = t.0.get_by_label("write it down").rect();
+        let play = t.0.get_by_label("play").rect();
+        assert!(start.top() > 100.0 && start.bottom() < play.top() - 50.0, "{x} {y}: {start:?} {play:?}");
+    }
+}
+
+#[test]
 fn words_can_be_cut_like_text() {
     let mut t = Test::new();
     t.load("talk.wav", 8);
