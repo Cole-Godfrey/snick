@@ -11,6 +11,8 @@ pub mod encode;
 pub mod icons;
 pub mod job;
 pub mod movie;
+#[cfg(any(target_arch = "wasm32", test))]
+pub mod parts;
 pub mod platform;
 pub mod player;
 pub mod record;

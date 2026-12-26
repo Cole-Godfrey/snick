@@ -127,12 +127,20 @@ fn odd_files_open_right() {
         ("little.mov", include_bytes!("odd/little.mov")),
         ("opus.mp4", include_bytes!("odd/opus.mp4")),
         ("four.wav", include_bytes!("odd/four.wav")),
+        // made with afconvert, with everything above 5 khz made up from what is below
+        ("small.m4a", include_bytes!("odd/small.m4a")),
+        // six channels, and the one for the bass is much louder
+        ("surround.m4a", include_bytes!("odd/surround.m4a")),
     ] {
         let t = open(bytes.to_vec(), name).unwrap();
         assert!((0.1..0.13).contains(&t.seconds()), "{name}: {} s", t.seconds());
         let x = t.render(0..t.len());
         let loud: Vec<f32> = x.iter().map(|c| c.iter().fold(0.0, |m: f32, s| m.max(s.abs()))).collect();
-        let want = if name == "four.wav" { vec![0.0, 0.125] } else { vec![0.125] };
+        let want = match name {
+            "four.wav" => vec![0.0, 0.125],
+            "surround.m4a" => vec![0.125, 0.125],
+            _ => vec![0.125],
+        };
         assert!(loud.len() == want.len() && loud.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.02), "{name}: {loud:?}");
     }
 }

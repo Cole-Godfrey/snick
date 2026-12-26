@@ -18,7 +18,7 @@ egui = "0.38.1"
 flacenc = { version = "0.5.1", default-features = false }
 nnnoiseless = { version = "0.5.2", default-features = false }
 opus-rs = "0.1.42"
-ruaac = "0.2"
+ruaac = { version = "0.2", features = ["he-aac"] }
 rustfft = "6.4.1"
 shine-rs = "0.1.6"
 symphonia = { version = "0.6.1", features = ["aac", "aiff", "alac", "caf", "isomp4", "mkv", "mpa", "ogg"] }

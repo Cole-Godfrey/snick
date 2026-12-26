@@ -7,10 +7,10 @@ use crate::{
     tags::Tags,
     track::{Piece, Track},
 };
-use std::{io::SeekFrom, sync::Arc};
+use std::{collections::VecDeque, io::SeekFrom, sync::Arc};
 use symphonia::core::{
     audio::{Channels, Position},
-    codecs::audio::{AudioDecoderOptions, well_known::*},
+    codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions, well_known::*},
     errors::Error,
     formats::{FormatOptions, TrackType, probe::Hint},
     io::{MediaSource, MediaSourceStream},
@@ -118,12 +118,19 @@ pub async fn open(tick: &Tick, mut data: Box<dyn MediaSource>, name: &str) -> Re
             tick.at(to.len() as f32 / total.max(1) as f32).await?;
         }
     } else {
-        let mut dec = symphonia::default::get_codecs()
-            .make_audio_decoder(&params, &AudioDecoderOptions::default())
-            .map_err(|_| Fail::because("this file uses a format i cannot decode"))?;
+        // whether aac makes up its highs from the lows only shows in the first packets
+        let mut first = VecDeque::new();
+        while params.codec == CODEC_ID_AAC && first.len() < 12 {
+            match format.next_packet() {
+                Ok(Some(p)) if p.track_id == id => first.push_back(p),
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        let mut dec = Decoder::new(&params, &first).ok_or_else(|| Fail::because("this file uses a format i cannot decode"))?;
         let mut block: Vec<Vec<f32>> = vec![];
         loop {
-            let p = match format.next_packet() {
+            let p = match first.pop_front().map_or_else(|| format.next_packet(), |p| Ok(Some(p))) {
                 Ok(Some(p)) => p,
                 Ok(None) => break,
                 // a file that stops early still has everything up to that point
@@ -134,26 +141,17 @@ pub async fn open(tick: &Tick, mut data: Box<dyn MediaSource>, name: &str) -> Re
             if p.track_id != id {
                 continue;
             }
-            match dec.decode(&p) {
-                Ok(b) => {
-                    b.copy_to_vecs_planar(&mut block);
-                    if block.len() > 2 {
-                        block = to_stereo(&block, b.spec().channels());
-                    }
-                    if block.is_empty() || b.spec().rate() == 0 {
-                        continue;
-                    }
-                    let to = out.get_or_insert_with(|| Builder::new(b.spec().rate(), block.len(), tight));
-                    let missing = vec![0.0; gap(due, b.spec().rate(), to.len())];
-                    for c in 0..to.channels() {
-                        to.push(c, &missing);
-                        to.push(c, &block[c.min(block.len() - 1)]);
-                    }
-                    tick.at(to.len() as f32 / total.max(1) as f32).await?;
-                }
-                Err(Error::DecodeError(_) | Error::IoError(_)) => continue,
-                Err(e) => return Err(Fail::because(e)),
+            let rate = dec.decode(&p, &mut block)?;
+            if rate == 0 || block.is_empty() {
+                continue;
             }
+            let to = out.get_or_insert_with(|| Builder::new(rate, block.len(), tight));
+            let missing = vec![0.0; gap(due, rate, to.len())];
+            for c in 0..to.channels() {
+                to.push(c, &missing);
+                to.push(c, &block[c.min(block.len() - 1)]);
+            }
+            tick.at(to.len() as f32 / total.max(1) as f32).await?;
         }
     }
     let out = out.filter(|b| !b.is_empty()).ok_or_else(|| Fail::because("there is no sound in this file"))?;
@@ -161,6 +159,72 @@ pub async fn open(tick: &Tick, mut data: Box<dyn MediaSource>, name: &str) -> Re
     sound.tags = Tags::read(format.metadata()).into();
     let list = movie.as_ref().map(Movie::played).unwrap_or_default();
     Ok((played(sound, &list), movie))
+}
+
+enum Decoder {
+    Any(Box<dyn AudioDecoder>),
+    /// symphonia knows neither surround sound in aac nor he-aac
+    Aac(Box<ruaac::AacDecoder>, Vec<f32>),
+}
+
+impl Decoder {
+    fn new(params: &AudioCodecParameters, first: &VecDeque<Packet>) -> Option<Decoder> {
+        let aac = || {
+            let config = match params.extra_data.as_deref() {
+                Some(b) => ruaac::AudioSpecificConfig::parse(b),
+                None => {
+                    let n = params.channels.as_ref()?.count() as u8;
+                    ruaac::AudioSpecificConfig::lc(params.sample_rate?, if n == 8 { 7 } else { n })
+                }
+            };
+            let config = config.ok()?.detect_sbr(first.iter().map(|p| &p.data[..])).ok()?;
+            let room = vec![0.0; ruaac::MAX_CHANNELS * 2 * ruaac::FRAME_LENGTH];
+            Some(Decoder::Aac(Box::new(ruaac::AacDecoder::new(&config).ok()?), room))
+        };
+        let any = || symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).ok();
+        (if params.codec == CODEC_ID_AAC { aac() } else { None }).or_else(|| any().map(Decoder::Any))
+    }
+
+    /// gives back the rate, or 0 if there is something wrong with this packet
+    fn decode(&mut self, p: &Packet, block: &mut Vec<Vec<f32>>) -> Result<u32, Fail> {
+        match self {
+            Decoder::Any(d) => match d.decode(p) {
+                Ok(b) => {
+                    b.copy_to_vecs_planar(block);
+                    if block.len() > 2 {
+                        let places = if let Channels::Positioned(p) = b.spec().channels() { p.iter().collect() } else { vec![] };
+                        *block = to_stereo(block, &places);
+                    }
+                    Ok(b.spec().rate())
+                }
+                Err(Error::DecodeError(_) | Error::IoError(_)) => Ok(0),
+                Err(e) => Err(Fail::because(e)),
+            },
+            Decoder::Aac(d, buf) => {
+                let Ok(info) = d.decode(&p.data, buf) else { return Ok(0) };
+                *block = buf.chunks(info.samples.max(1)).take(info.channels).map(<[f32]>::to_vec).collect();
+                if block.len() > 2 {
+                    use ruaac::ChannelPosition::*;
+                    let place = |p: &ruaac::ChannelPosition| match p {
+                        FrontLeft => Position::FRONT_LEFT,
+                        FrontRight => Position::FRONT_RIGHT,
+                        FrontLeftOfCenter => Position::FRONT_LEFT_CENTER,
+                        FrontRightOfCenter => Position::FRONT_RIGHT_CENTER,
+                        SideLeft => Position::SIDE_LEFT,
+                        SideRight => Position::SIDE_RIGHT,
+                        BackLeft => Position::REAR_LEFT,
+                        BackRight => Position::REAR_RIGHT,
+                        TopFrontLeft => Position::TOP_FRONT_LEFT,
+                        TopFrontRight => Position::TOP_FRONT_RIGHT,
+                        Lfe => Position::LFE1,
+                        _ => Position::FRONT_CENTER,
+                    };
+                    *block = to_stereo(block, &d.channel_layout().iter().map(place).collect::<Vec<_>>());
+                }
+                Ok(d.sample_rate())
+            }
+        }
+    }
 }
 
 /// only the parts that a player would play. an empty list means everything.
@@ -188,16 +252,13 @@ fn played(src: Source, list: &[(Option<f64>, f64)]) -> Track {
 }
 
 /// folds surround sound into two sides
-fn to_stereo(ch: &[Vec<f32>], places: &Channels) -> Vec<Vec<f32>> {
+fn to_stereo(ch: &[Vec<f32>], places: &[Position]) -> Vec<Vec<f32>> {
     let left = Position::REAR_LEFT | Position::SIDE_LEFT | Position::FRONT_LEFT_CENTER | Position::TOP_FRONT_LEFT | Position::TOP_REAR_LEFT;
     let right =
         Position::REAR_RIGHT | Position::SIDE_RIGHT | Position::FRONT_RIGHT_CENTER | Position::TOP_FRONT_RIGHT | Position::TOP_REAR_RIGHT;
-    let places: Vec<Position> = match places {
-        // recorders with four microphones often say that the last one is for the bass
-        Channels::Positioned(p) if !(ch.len() == 4 && p.contains(Position::LFE1)) => p.iter().collect(),
-        _ => vec![],
-    };
-    let share = |i: usize| match places.get(i).copied() {
+    // recorders with four microphones often say that the last one is for the bass
+    let wrong = ch.len() == 4 && places.contains(&Position::LFE1);
+    let share = |i: usize| match places.get(i).copied().filter(|_| !wrong) {
         Some(Position::FRONT_LEFT) => [1.0, 0.0],
         Some(Position::FRONT_RIGHT) => [0.0, 1.0],
         Some(Position::LFE1 | Position::LFE2) => [0.0, 0.0],

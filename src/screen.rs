@@ -504,13 +504,18 @@ mod web {
         /// there may be something new to see
         fresh: Rc<Cell<bool>>,
         broken: Rc<Cell<bool>>,
-        _heard: [Closure<dyn FnMut()>; 2],
+        heard: [Closure<dyn FnMut()>; 2],
     }
 
     struct Player {
         video: HtmlVideoElement,
         /// where it was told to go
         asked: f64,
+        /// safari has nothing to show of a video that never played. there it plays for a moment first.
+        awake: bool,
+        woken: Option<f64>,
+        /// called when there is something new to see
+        call: js_sys::Function,
     }
 
     impl Player {
@@ -519,6 +524,26 @@ mod web {
             if self.asked != second && !self.video.seeking() && self.video.ready_state() > 0 {
                 self.asked = second;
                 self.video.set_current_time(second);
+                // the new frame can come later than the news that it has arrived there
+                let when = js_sys::Reflect::get(&self.video, &"requestVideoFrameCallback".into());
+                if let Some(when) = when.ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok()) {
+                    let _ = when.call1(&self.video, &self.call);
+                }
+            }
+        }
+
+        fn play(&self) {
+            if self.video.paused()
+                && let Ok(started) = self.video.play()
+            {
+                // it only fails when it is told to stop again right away
+                wasm_bindgen_futures::spawn_local(async { drop(wasm_bindgen_futures::JsFuture::from(started).await) });
+            }
+        }
+
+        fn pause(&self) {
+            if !self.video.paused() {
+                let _ = self.video.pause();
             }
         }
 
@@ -554,23 +579,52 @@ mod web {
                 }
                 video.set_onerror(Some(heard[1].as_ref().unchecked_ref()));
                 video.set_src(&url);
-                Some(Player { video, asked: 0.0 })
+                let call = heard[0].as_ref().unchecked_ref::<js_sys::Function>().clone();
+                Some(Player { video, asked: 0.0, awake: false, woken: None, call })
             };
             let players = [player()?, player()?];
             let canvas: HtmlCanvasElement = page.create_element("canvas").ok()?.unchecked_into();
             let how = js_sys::Object::new();
             js_sys::Reflect::set(&how, &"willReadFrequently".into(), &JsValue::TRUE).ok()?;
             let brush = canvas.get_context_with_context_options("2d", &how).ok()??.unchecked_into();
-            Some(Screen { players, url, canvas, brush, image: None, drawn: 0.0, fresh, broken, _heard: heard })
+            Some(Screen { players, url, canvas, brush, image: None, drawn: 0.0, fresh, broken, heard })
         }
 
+        /// nothing as long as there is no picture
         pub fn shape(&self) -> Option<f32> {
             let v = &self.players[0].video;
             let (w, h) = (v.video_width(), v.video_height());
-            (!self.broken.get() && w > 0 && h > 0).then_some(w as f32 / h as f32)
+            (!self.broken.get() && self.image.is_some() && w > 0 && h > 0).then_some(w as f32 / h as f32)
+        }
+
+        /// whether the video can be drawn already
+        fn wake(&mut self, ctx: &egui::Context) -> bool {
+            let now = ctx.input(|i| i.time);
+            for p in self.players.iter_mut().filter(|p| !p.awake && p.ready()) {
+                self.brush.clear_rect(0.0, 0.0, 1.0, 1.0);
+                let _ = self.brush.draw_image_with_html_video_element_and_dw_and_dh(&p.video, 0.0, 0.0, 1.0, 1.0);
+                p.awake = self.brush.get_image_data(0.0, 0.0, 1.0, 1.0).is_ok_and(|d| d.data()[3] > 0);
+                if p.awake {
+                    if p.woken.is_some() {
+                        p.pause();
+                        p.asked = f64::NAN;
+                    }
+                    continue;
+                }
+                p.play();
+                if now - *p.woken.get_or_insert(now) > 4.0 {
+                    p.pause();
+                    self.broken.set(true);
+                }
+                ctx.request_repaint_after_secs(0.03);
+            }
+            self.players[0].awake && !self.broken.get()
         }
 
         pub fn follow(&mut self, ctx: &egui::Context, m: Moment, playing: bool, width: f32) {
+            if self.broken.get() || !self.wake(ctx) {
+                return;
+            }
             let playing = playing && m.speed > 0.0;
             if playing {
                 if self.players[0].video.paused() || self.players[0].off(m.at) > 0.15 {
@@ -588,25 +642,18 @@ mod web {
                 if v.playback_rate() != rate {
                     v.set_playback_rate(rate);
                 }
-                if v.paused()
-                    && let Ok(started) = v.play()
-                {
-                    // it only fails when it is told to stop again right away
-                    wasm_bindgen_futures::spawn_local(async { drop(wasm_bindgen_futures::JsFuture::from(started).await) });
-                }
+                self.players[0].play();
             } else {
-                if !self.players[0].video.paused() {
-                    let _ = self.players[0].video.pause();
-                }
+                self.players[0].pause();
                 // a little later, because the browser rounds
                 self.players[0].go(m.at + 0.001);
             }
             let other = &mut self.players[1];
-            if !other.video.paused() {
-                let _ = other.video.pause();
-            }
-            if let Some(then) = m.then.filter(|_| playing && m.left < 3.0) {
-                other.go(then + 0.001);
+            if other.awake {
+                other.pause();
+                if let Some(then) = m.then.filter(|_| playing && m.left < 3.0) {
+                    other.go(then + 0.001);
+                }
             }
             // getting at the pixels is slow, so this takes no more than 30 or so a second
             let now = ctx.input(|i| i.time);
@@ -641,7 +688,10 @@ mod web {
         fn drop(&mut self) {
             for p in &self.players {
                 p.video.set_onerror(None);
-                let _ = p.video.pause();
+                for name in ["loadeddata", "seeked"] {
+                    let _ = p.video.remove_event_listener_with_callback(name, self.heard[0].as_ref().unchecked_ref());
+                }
+                p.pause();
                 let _ = p.video.remove_attribute("src");
                 p.video.load();
             }

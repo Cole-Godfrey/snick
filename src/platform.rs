@@ -1,6 +1,9 @@
 //! picking and saving files, which works differently on the desktop and in a browser
 
-use crate::movie::Bit;
+use crate::{
+    job::{Fail, Tick},
+    movie::Bit,
+};
 use std::sync::{Arc, mpsc::Sender};
 
 #[derive(Clone)]
@@ -8,9 +11,8 @@ pub enum Input {
     #[cfg(not(target_arch = "wasm32"))]
     Path(std::path::PathBuf),
     Bytes(String, Arc<[u8]>),
-    /// nothing when the browser could not read it
     #[cfg(target_arch = "wasm32")]
-    File(String, Option<web::Buffer>),
+    File(String, web::File),
 }
 
 impl Input {
@@ -24,15 +26,27 @@ impl Input {
         }
     }
 
+    /// has to come before it is opened, because a browser only reads files in the background.
+    /// gives back what is left of the progress bar.
+    pub async fn ready(&mut self, tick: Tick) -> Result<Tick, Fail> {
+        #[cfg(target_arch = "wasm32")]
+        if let Input::File(_, f) = self {
+            f.read(&tick.part(0.0, 0.4)).await?;
+            return Ok(tick.part(0.4, 1.0));
+        }
+        Ok(tick)
+    }
+
     pub fn open(&self) -> std::io::Result<Box<dyn symphonia::core::io::MediaSource>> {
         Ok(match self {
             #[cfg(not(target_arch = "wasm32"))]
             Input::Path(p) => Box::new(std::fs::File::open(p)?),
             Input::Bytes(_, b) => Box::new(std::io::Cursor::new(b.clone())),
             #[cfg(target_arch = "wasm32")]
-            Input::File(_, b) => {
-                Box::new(b.clone().ok_or_else(|| std::io::Error::other("the browser cannot read it, maybe it is too big"))?)
-            }
+            Input::File(_, f) => Box::new(
+                f.open()
+                    .ok_or_else(|| std::io::Error::other("the browser cannot read it, maybe it is too big. the desktop version can"))?,
+            ),
         })
     }
 }
@@ -170,84 +184,95 @@ mod mac {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use web::{address, can_drop, download, dropped, fetch, guard, pick};
+pub use web::{File, address, can_drop, download, dropped, guard, pick};
 
 #[cfg(target_arch = "wasm32")]
 mod web {
     use super::*;
-    use std::io;
+    use crate::parts::{Parts, Store};
+    use std::ops::Range;
     use wasm_bindgen::{JsCast, JsValue, prelude::*};
-    use wasm_bindgen_futures::{JsFuture, spawn_local};
+    use wasm_bindgen_futures::JsFuture;
 
-    /// a file in the browser's own memory. it is read from there bit by bit, because ours is small.
-    #[derive(Clone)]
-    pub struct Buffer {
-        data: js_sys::Uint8Array,
-        at: u64,
-        file: web_sys::Blob,
-    }
+    /// the browser's own memory, because ours is small
+    pub struct Memory(js_sys::Uint8Array);
 
     // a tab has only one thread
-    unsafe impl Send for Buffer {}
-    unsafe impl Sync for Buffer {}
+    unsafe impl Send for Memory {}
+    unsafe impl Sync for Memory {}
 
-    impl io::Read for Buffer {
-        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-            let len = self.data.length() as u64;
-            let at = self.at.min(len);
-            let n = (len - at).min(out.len() as u64);
-            self.data.subarray(at as u32, (at + n) as u32).copy_to(&mut out[..n as usize]);
-            self.at = at + n;
-            Ok(n as usize)
+    impl Store for Memory {
+        fn copy(&self, from: usize, to: &mut [u8]) {
+            self.0.subarray(from as u32, (from + to.len()) as u32).copy_to(to);
+        }
+
+        fn pick(self, parts: &[Range<usize>]) -> Self {
+            let new = js_sys::Uint8Array::new_with_length(parts.iter().map(|p| p.len() as u32).sum());
+            let mut at = 0;
+            for p in parts {
+                new.set(&self.0.subarray(p.start as u32, p.end as u32), at);
+                at += p.len() as u32;
+            }
+            Memory(new)
         }
     }
 
-    impl io::Seek for Buffer {
-        fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
-            let (from, by) = match to {
-                io::SeekFrom::Start(n) => (n, 0),
-                io::SeekFrom::End(n) => (self.data.length() as u64, n),
-                io::SeekFrom::Current(n) => (self.at, n),
+    #[derive(Clone)]
+    pub struct File {
+        place: Place,
+        data: Option<Parts<Memory>>,
+    }
+
+    #[derive(Clone)]
+    enum Place {
+        Here(web_sys::Blob),
+        /// next to the page
+        There(&'static str),
+    }
+
+    unsafe impl Send for File {}
+    unsafe impl Sync for File {}
+
+    impl File {
+        pub fn next_to_the_page(path: &'static str) -> File {
+            File { place: Place::There(path), data: None }
+        }
+
+        pub fn open(&self) -> Option<Parts<Memory>> {
+            self.data.clone()
+        }
+
+        fn blob(&self) -> Option<&web_sys::Blob> {
+            if let Place::Here(b) = &self.place { Some(b) } else { None }
+        }
+
+        pub async fn read(&mut self, tick: &Tick) -> Result<(), Fail> {
+            if let Place::There(path) = self.place {
+                let get = async {
+                    let answer: web_sys::Response = JsFuture::from(web_sys::window()?.fetch_with_str(path)).await.ok()?.unchecked_into();
+                    let all = answer.ok().then(|| answer.blob().ok())??;
+                    Some(JsFuture::from(all).await.ok()?.unchecked_into())
+                };
+                self.place = Place::Here(get.await.ok_or_else(|| Fail::because("could not get the file. are you offline?"))?);
+            }
+            let Some(blob) = self.blob() else { return Ok(()) };
+            let size = blob.size() as u64;
+            let get = async |r: Range<u64>| {
+                let part = blob.slice_with_f64_and_f64(r.start as f64, r.end as f64).ok()?;
+                let data = JsFuture::from(part.array_buffer()).await.ok()?;
+                Some(Memory(js_sys::Uint8Array::new(&data)))
             };
-            self.at = from.checked_add_signed(by).ok_or(io::ErrorKind::InvalidInput)?;
-            Ok(self.at)
+            let mut data = if size > 32 << 20 { Parts::of_video(tick, size, get).await? } else { None };
+            if data.is_none() {
+                data = get(0..size).await.map(|all| Parts::whole(size, all));
+            }
+            self.data = data;
+            Ok(())
         }
     }
 
-    impl symphonia::core::io::MediaSource for Buffer {
-        fn is_seekable(&self) -> bool {
-            true
-        }
-
-        fn byte_len(&self) -> Option<u64> {
-            Some(self.data.length() as u64)
-        }
-    }
-
-    async fn buffer(file: web_sys::Blob) -> Option<Buffer> {
-        let data = JsFuture::from(file.array_buffer()).await.ok()?;
-        Some(Buffer { data: js_sys::Uint8Array::new(&data), at: 0, file })
-    }
-
-    fn read(ctx: egui::Context, file: web_sys::File, to: Sender<Input>) {
-        spawn_local(async move {
-            let _ = to.send(Input::File(file.name(), buffer(file.into()).await));
-            ctx.request_repaint();
-        });
-    }
-
-    /// gets a file that lies next to the page
-    pub fn fetch(ctx: &egui::Context, path: &'static str, name: &str, to: Sender<Input>) {
-        let (ctx, name) = (ctx.clone(), name.to_string());
-        spawn_local(async move {
-            let get = async {
-                let answer: web_sys::Response = JsFuture::from(web_sys::window()?.fetch_with_str(path)).await.ok()?.unchecked_into();
-                let all = answer.ok().then(|| answer.blob().ok())??;
-                buffer(JsFuture::from(all).await.ok()?.unchecked_into()).await
-            };
-            let _ = to.send(Input::File(name, get.await));
-            ctx.request_repaint();
-        });
+    fn input(file: web_sys::File) -> Input {
+        Input::File(file.name(), File { place: Place::Here(file.into()), data: None })
     }
 
     pub fn can_drop() -> bool {
@@ -256,7 +281,8 @@ mod web {
 
     pub fn dropped(ctx: &egui::Context, file: egui::DroppedFileHandle, to: Sender<Input>) {
         if let Some(f) = file.web_file() {
-            read(ctx.clone(), f.clone(), to);
+            let _ = to.send(input(f.clone()));
+            ctx.request_repaint();
         }
     }
 
@@ -265,38 +291,68 @@ mod web {
     }
 
     pub fn pick(ctx: &egui::Context, to: Sender<Input>) {
-        let input: web_sys::HtmlInputElement = document().create_element("input").unwrap().unchecked_into();
-        input.set_type("file");
-        input.set_accept(&format!("audio/*,video/*,.{}", crate::decode::ENDINGS.join(",.")));
-        let (i, ctx) = (input.clone(), ctx.clone());
+        let field: web_sys::HtmlInputElement = document().create_element("input").unwrap().unchecked_into();
+        field.set_type("file");
+        field.set_accept(&format!("audio/*,video/*,.{}", crate::decode::ENDINGS.join(",.")));
+        let (f, ctx) = (field.clone(), ctx.clone());
         let picked = Closure::once_into_js(move || {
-            if let Some(file) = i.files().and_then(|f| f.get(0)) {
-                read(ctx, file, to);
+            if let Some(file) = f.files().and_then(|f| f.get(0)) {
+                let _ = to.send(input(file));
+                ctx.request_repaint();
             }
         });
-        input.set_onchange(Some(picked.unchecked_ref()));
-        input.click();
+        field.set_onchange(Some(picked.unchecked_ref()));
+        field.click();
     }
 
-    pub fn download(name: &str, mime: &str, from: Option<&Input>, bits: &[Bit]) -> Result<(), String> {
-        let go = || -> Result<(), JsValue> {
-            let parts = js_sys::Array::new();
-            for b in bits {
-                let part = match (b, from) {
-                    (Bit::New(b), _) => js_sys::Uint8Array::from(&b[..]),
-                    (Bit::Old(r), Some(Input::File(_, Some(f)))) => f.data.subarray(r.start as u32, r.end as u32),
-                    _ => return Err(JsValue::NULL),
-                };
-                parts.push(&part);
+    /// puts the new file together and hands it over
+    pub async fn download(tick: &Tick, name: &str, mime: &str, from: Option<&Input>, bits: Vec<Bit>) -> Result<(), Fail> {
+        let refused = |_: JsValue| Fail::because("the browser did not accept the file");
+        let old = if let Some(Input::File(_, f)) = from { f.blob() } else { None };
+        let all = js_sys::Array::new();
+        let (total, mut done) = (bits.iter().map(Bit::size).sum::<u64>().max(1) as f32, 0);
+        let mut bits = bits.into_iter().peekable();
+        while bits.peek().is_some() {
+            // everything that comes from the same 32 mb of the old file
+            let (mut span, mut block) = (0..0, vec![]);
+            while let Some(b) = bits.next_if(|b| match b {
+                Bit::New(_) => true,
+                Bit::Old(r) => span.is_empty() || (span.start <= r.start && r.end <= span.start + (32 << 20)),
+            }) {
+                if let Bit::Old(r) = &b {
+                    span = if span.is_empty() { r.clone() } else { span.start..span.end.max(r.end) };
+                }
+                done += b.size();
+                block.push(b);
             }
-            let url = web_sys::Url::create_object_url_with_blob(&blob(&parts, mime)?)?;
+            all.push(&together(old, span, &block, mime).await.map_err(refused)?);
+            tick.at(done as f32 / total).await?;
+        }
+        let go = || {
+            let url = web_sys::Url::create_object_url_with_blob(&blob(&all, mime)?)?;
             let a: web_sys::HtmlAnchorElement = document().create_element("a")?.unchecked_into();
             a.set_href(&url);
             a.set_download(name);
             a.click();
             web_sys::Url::revoke_object_url(&url)
         };
-        go().map_err(|_| "the browser did not accept the file".into())
+        go().map_err(refused)
+    }
+
+    async fn together(old: Option<&web_sys::Blob>, span: Range<u64>, bits: &[Bit], mime: &str) -> Result<JsValue, JsValue> {
+        let cut = |r: &Range<u64>| old.ok_or(JsValue::NULL)?.slice_with_f64_and_f64(r.start as f64, r.end as f64);
+        // a long video has thousands of small pieces, and the browser takes a minute to pick them from the disk
+        let near = if bits.len() > 16 { Some(JsFuture::from(cut(&span)?.array_buffer()).await?) } else { None };
+        let near = near.map(|b| js_sys::Uint8Array::new(&b));
+        let parts = js_sys::Array::new();
+        for b in bits {
+            parts.push(&match (b, &near) {
+                (Bit::New(b), _) => js_sys::Uint8Array::from(&b[..]).into(),
+                (Bit::Old(r), Some(near)) => near.subarray((r.start - span.start) as u32, (r.end - span.start) as u32).into(),
+                (Bit::Old(r), None) => JsValue::from(cut(r)?),
+            });
+        }
+        Ok(blob(&parts, mime)?.into())
     }
 
     fn blob(parts: &js_sys::Array, mime: &str) -> Result<web_sys::Blob, JsValue> {
@@ -309,7 +365,7 @@ mod web {
     pub fn address(input: &Input, mime: &str) -> Option<String> {
         let made;
         let blob: &web_sys::Blob = match input {
-            Input::File(_, f) => &f.as_ref()?.file,
+            Input::File(_, f) => f.blob()?,
             Input::Bytes(_, b) => {
                 made = blob(&js_sys::Array::of1(&js_sys::Uint8Array::from(&b[..])), mime).ok()?;
                 &made

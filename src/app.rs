@@ -103,10 +103,7 @@ enum Msg {
     Picked(std::path::PathBuf),
     #[cfg(not(target_arch = "wasm32"))]
     SaveTo(std::path::PathBuf, Wanted),
-    #[cfg(not(target_arch = "wasm32"))]
     Saved(String, Option<Track>),
-    #[cfg(target_arch = "wasm32")]
-    Download(String, Wanted, Vec<Bit>),
 }
 
 /// what to save
@@ -243,6 +240,7 @@ pub struct App {
     looped: bool,
     rec: Option<Recorder>,
     pub screen: Option<Screen>,
+    picture_width: f32,
     job: Option<Job<Msg>>,
     /// the job writes a file
     saving: bool,
@@ -291,6 +289,7 @@ impl App {
             looped: false,
             rec: None,
             screen: None,
+            picture_width: 640.0,
             job: None,
             saving: false,
             picks: mpsc::channel(),
@@ -340,9 +339,10 @@ impl App {
         self.theme.apply(ctx);
     }
 
-    pub fn load(&mut self, ctx: &egui::Context, input: Input) {
+    pub fn load(&mut self, ctx: &egui::Context, mut input: Input) {
         let name = input.name();
         self.start(ctx, format!("opening {name}"), move |tick| async move {
+            let tick = input.ready(tick).await?;
             let data = input.open().map_err(|e| Fail::because(format!("could not open {name}: {e}")))?;
             let (track, movie) = decode::open(&tick, data, &name).await?;
             let film = movie.and_then(|m| Film::new(input, &m, track.len()));
@@ -407,13 +407,16 @@ impl App {
             }
             Ok(Msg::Changed(e, done)) => {
                 if let Some(d) = &mut self.doc {
-                    let before = d.track.seconds();
+                    let gone = d.track.seconds() - done.track.seconds();
+                    let pauses = matches!(e, Effect::Pauses { .. });
+                    if pauses && gone < 0.005 {
+                        return self.say("no pause was that long", false);
+                    }
                     let sel = d.sel.is_some().then(|| done.changed.clone());
                     let cursor = if sel.is_some() { done.changed.start } else { d.cursor };
                     d.edit(e.name(), done.track, sel, cursor);
-                    let gone = before - d.track.seconds();
-                    if let Effect::Pauses { .. } = e {
-                        self.say(if gone > 0.005 { format!("{} shorter", span(gone)) } else { "no pause was that long".into() }, false);
+                    if pauses {
+                        self.say(format!("{} shorter", span(gone)), false);
                     } else if let Some(n) = done.note {
                         self.say(n, false);
                     }
@@ -430,18 +433,11 @@ impl App {
             Ok(Msg::Picked(path)) => self.load(ctx, Input::Path(path)),
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Msg::SaveTo(path, what)) => self.write(ctx, path, what),
-            #[cfg(not(target_arch = "wasm32"))]
-            Ok(Msg::Saved(name, t)) => self.saved(name, t),
-            #[cfg(target_arch = "wasm32")]
-            Ok(Msg::Download(name, what, bits)) => {
-                let mime = match &what.to {
-                    To::Sound(f, _) => f.mime(),
-                    To::Film(f) => f.mime(),
-                };
-                match platform::download(&name, mime, what.to.from(), &bits) {
-                    Ok(()) => self.saved(name, what.whole()),
-                    Err(e) => self.say(e, true),
+            Ok(Msg::Saved(name, t)) => {
+                if let (Some(d), Some(t)) = (&mut self.doc, t) {
+                    d.mark_saved(t);
                 }
+                self.say(format!("saved {name}"), false);
             }
         }
     }
@@ -462,13 +458,6 @@ impl App {
             Ok(Msg::Saved(name, what.whole()))
         });
         self.saving = true;
-    }
-
-    fn saved(&mut self, name: String, t: Option<Track>) {
-        if let (Some(d), Some(t)) = (&mut self.doc, t) {
-            d.mark_saved(t);
-        }
-        self.say(format!("saved {name}"), false);
     }
 
     fn arrive(&mut self, ctx: &egui::Context, new: New) {
@@ -739,8 +728,13 @@ impl App {
         {
             let shown = format!("{name}.{}", what.to.ending());
             self.start(ctx, format!("saving {shown}"), move |tick| async move {
-                let bits = what.bits(&tick).await?;
-                Ok(Msg::Download(shown, what, bits))
+                let bits = what.bits(&tick.part(0.0, 0.9)).await?;
+                let mime = match &what.to {
+                    To::Sound(f, _) => f.mime(),
+                    To::Film(f) => f.mime(),
+                };
+                platform::download(&tick.part(0.9, 1.0), &shown, mime, what.to.from(), bits).await?;
+                Ok(Msg::Saved(shown, what.whole()))
             });
             self.saving = true;
         }
@@ -843,6 +837,9 @@ impl App {
                 Panel::top("overview").exact_size(58.0).frame(bar(t.bg)).show_separator_line(false).show(ui, |ui| self.overview(ui));
             }
             let room = ui.available_size();
+            if room.y > 240.0 {
+                self.follow_picture(&ctx);
+            }
             if let Some(shape) = self.screen.as_ref().and_then(Screen::shape).filter(|_| room.y > 240.0) {
                 let most = (room.y - 120.0).min((room.x - 24.0) / shape + 14.0);
                 Panel::top("picture")
@@ -1277,16 +1274,10 @@ impl App {
         resp.on_hover_cursor(CursorIcon::PointingHand);
     }
 
-    /// what the video shows at the playhead
-    fn picture(&mut self, ui: &mut Ui, shape: f32) {
-        let (t, ctx) = (self.theme, ui.ctx().clone());
+    /// the picture goes to what the video shows at the playhead
+    fn follow_picture(&mut self, ctx: &egui::Context) {
         let playing = self.player.position().filter(|_| !self.preview);
-        let full = ui.available_rect_before_wrap();
-        ui.allocate_rect(full, Sense::hover());
         let (Some(d), Some(screen)) = (&self.doc, &mut self.screen) else { return };
-        let room = Rect::from_min_max(full.min, full.max - vec2(0.0, 14.0));
-        let size = vec2(room.width().min(room.height() * shape), room.height().min(room.width() / shape));
-        let r = Rect::from_center_size(room.center(), size);
         let at = match (&d.sel, self.anchor) {
             _ if playing.is_some() => playing.unwrap_or(0.0) as usize,
             // while selecting it shows the end that moves
@@ -1295,11 +1286,21 @@ impl App {
             _ => d.cursor,
         };
         if let Some(m) = d.film.as_ref().and_then(|f| f.moment(&d.track, at)) {
-            screen.follow(&ctx, m, playing.is_some(), r.width() * ctx.pixels_per_point());
+            screen.follow(ctx, m, playing.is_some(), self.picture_width * ctx.pixels_per_point());
         }
+    }
+
+    fn picture(&mut self, ui: &mut Ui, shape: f32) {
+        let (t, ctx) = (self.theme, ui.ctx().clone());
+        let full = ui.available_rect_before_wrap();
+        ui.allocate_rect(full, Sense::hover());
+        let room = Rect::from_min_max(full.min, full.max - vec2(0.0, 14.0));
+        let size = vec2(room.width().min(room.height() * shape), room.height().min(room.width() / shape));
+        let r = Rect::from_center_size(room.center(), size);
+        self.picture_width = size.x;
         let p = ui.painter();
         let round = CornerRadius::same(7);
-        match screen.image() {
+        match self.screen.as_ref().and_then(Screen::image) {
             Some(i) => {
                 let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
                 p.add(egui::epaint::RectShape::filled(r, round, Color32::WHITE).with_texture(i, uv));
@@ -1586,8 +1587,7 @@ impl App {
         }
         #[cfg(target_arch = "wasm32")]
         if link(198.0, "or a video from the moon, 1971", "try it with a video") {
-            self.say("getting the video", false);
-            platform::fetch(&ctx, "hammer.mp4", "hammer and feather.mp4", self.picks.0.clone());
+            self.load(&ctx, Input::File("hammer and feather.mp4".into(), platform::File::next_to_the_page("hammer.mp4")));
         }
         if cfg!(target_arch = "wasm32") {
             let row = Rect::from_center_size(pos2(c.x, r.bottom() - 26.0), vec2(r.width(), 20.0));

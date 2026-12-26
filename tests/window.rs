@@ -196,6 +196,12 @@ fn shorter_pauses() {
     t.click("apply to all");
     assert!((3.0..4.0).contains(&(all - t.seconds())));
     assert!(t.0.query_by_label("apply to all").is_none());
+    // nothing is left to shorten now
+    t.click("shorten pauses");
+    t.click("apply to all");
+    assert!(t.sees("no pause was that long"));
+    t.key(Modifiers::COMMAND, Key::Z);
+    assert_eq!(t.seconds(), all);
 }
 
 #[test]
