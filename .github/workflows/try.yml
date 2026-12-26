@@ -28,7 +28,7 @@ jobs:
         run: |
           export XDG_RUNTIME_DIR=$(mktemp -d)
           printf '[shell]\npanel-position=none\n' > weston.ini
-          weston --config=$PWD/weston.ini --backend=headless --renderer=pixman --width=1280 --height=800 --debug --socket=wayland-9 & weston=$!
+          weston --config=$PWD/weston.ini --backend=headless --renderer=pixman --width=1400 --height=1000 --debug --socket=wayland-9 & weston=$!
           sleep 3
           export WAYLAND_DISPLAY=wayland-9
           target/release/snick assets/moon.opus & app=$!

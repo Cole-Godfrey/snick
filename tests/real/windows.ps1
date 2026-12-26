@@ -15,11 +15,20 @@ function press($keys) {
   sleep 2
 }
 
+function await($title) {
+  foreach ($i in 1..20) {
+    sleep 1
+    if ($shell.AppActivate($title)) { sleep 1; return }
+  }
+  throw "$title did not come up"
+}
+
+$shell = New-Object -ComObject WScript.Shell
 $app = Start-Process $exe assets/moon.opus -PassThru
 sleep 8
 look 1-start
 if ($name -eq "windows") {
-  (New-Object -ComObject WScript.Shell).AppActivate($app.Id)
+  $shell.AppActivate($app.Id)
   press " "
   look 2-play
   press "r"
@@ -27,12 +36,15 @@ if ($name -eq "windows") {
   press "^s"
   look 4-save
   press "{ENTER}"
+  await "Save As"
   look 5-save-dialog
   press "^a"
   press "C:\try\saved.opus{ENTER}"
   look 6-saved
   ls C:\try
+  $shell.AppActivate($app.Id)
   press "^o"
+  await "Open"
   press "C:\try{ENTER}"
   press "saved.opus"
   look 7-open-dialog

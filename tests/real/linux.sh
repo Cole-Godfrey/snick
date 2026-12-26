@@ -14,7 +14,14 @@ if [ "$on" = wayland ]; then
   WAYLAND_DISPLAY=$(basename "$(ls "$XDG_RUNTIME_DIR"/wayland-? | head -1)")
   export WAYLAND_DISPLAY XDG_CURRENT_DESKTOP=sway
   # the window needs a moment to get to know a new keyboard
-  press() { [ "$1" = ctrl ] && wtype -s 400 -M ctrl -k "$2" -m ctrl -s 100 || wtype -s 400 -k "$1" -s 100; sleep 2; }
+  press() {
+    case $1 in
+      ctrl) wtype -s 400 -M ctrl -s 50 -k "$2" -s 50 -m ctrl -s 100 ;;
+      Return) printf '\n' | wtype -s 400 - ;;
+      *) wtype -s 400 -k "$1" -s 100 ;;
+    esac
+    sleep 2
+  }
   write() { wtype -s 400 -d 30 "$1"; sleep 1; }
   look() { grim "pictures/$on-$1.png"; }
 else
