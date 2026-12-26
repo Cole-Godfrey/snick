@@ -8,6 +8,7 @@ use crate::{
     encode::{self, Format},
     icons,
     job::{Fail, Job, Tick},
+    movie::{Bit, Film},
     platform::{self, Input},
     player::Player,
     record::Recorder,
@@ -91,7 +92,7 @@ const KEYS: &[(Modifiers, Key, Act)] = &[
 ];
 
 enum Msg {
-    Opened(String, Source),
+    Opened(New),
     /// a clip that now fits the track, and the range it replaces
     Fits(Track, Range<usize>),
     Changed(Effect, Done),
@@ -103,15 +104,48 @@ enum Msg {
     #[cfg(not(target_arch = "wasm32"))]
     Saved(String, Option<Track>),
     #[cfg(target_arch = "wasm32")]
-    Download(String, Wanted, Vec<u8>),
+    Download(String, Wanted, Vec<Bit>),
 }
 
 /// what to save
-pub type Wanted = (Track, Range<usize>, Format, Arc<Tags>);
+pub struct Wanted {
+    pub track: Track,
+    pub part: Range<usize>,
+    pub to: To,
+}
 
-/// the track, unless only a part of it was saved
-fn whole((t, r, ..): Wanted) -> Option<Track> {
-    (r == (0..t.len())).then_some(t)
+#[derive(Clone)]
+pub enum To {
+    Sound(Format, Arc<Tags>),
+    Film(Arc<Film>),
+}
+
+impl To {
+    fn ending(&self) -> &'static str {
+        match self {
+            To::Sound(f, _) => f.ending(),
+            To::Film(f) => f.ending,
+        }
+    }
+
+    /// the old file that a part of the new one comes from
+    fn from(&self) -> Option<&Input> {
+        if let To::Film(f) = self { Some(f.input()) } else { None }
+    }
+}
+
+impl Wanted {
+    async fn bits(&self, tick: &Tick) -> Result<Vec<Bit>, Fail> {
+        match &self.to {
+            To::Sound(f, tags) => Ok(vec![Bit::New(encode::encode(tick, &self.track, self.part.clone(), *f, tags).await?)]),
+            To::Film(f) => f.with_sound(tick, &self.track).await,
+        }
+    }
+
+    /// the track, unless only a part of it was saved
+    fn whole(self) -> Option<Track> {
+        (self.part == (0..self.track.len())).then_some(self.track)
+    }
 }
 
 /// a dialog of the system
@@ -125,6 +159,7 @@ enum Dialog {
 struct New {
     name: String,
     track: Track,
+    film: Option<Film>,
     recorded: bool,
 }
 
@@ -174,7 +209,10 @@ struct Set {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
+    /// back into the video
+    Film,
     Mp3,
+    M4a,
     Wav,
     Flac,
     Opus,
@@ -300,13 +338,14 @@ impl App {
         let name = input.name();
         self.start(ctx, format!("opening {name}"), move |tick| async move {
             let data = input.open().map_err(|e| Fail::because(format!("could not open {name}: {e}")))?;
-            let s = decode::open(&tick, data, &name).await?;
-            Ok(Msg::Opened(name, s))
+            let (track, movie) = decode::open(&tick, data, &name).await?;
+            let film = movie.and_then(|m| Film::new(input, &m, track.len()));
+            Ok(Msg::Opened(New { name, track, film, recorded: false }))
         });
     }
 
     pub fn load_sample(&mut self, ctx: &egui::Context) {
-        self.load(ctx, Input::Bytes("one small step.opus".into(), SAMPLE.to_vec()));
+        self.load(ctx, Input::Bytes("one small step.opus".into(), SAMPLE.into()));
     }
 
     pub fn busy(&self) -> bool {
@@ -350,7 +389,7 @@ impl App {
         match result {
             Err(Fail::Stopped) => {}
             Err(Fail::Because(why)) => self.say(why, true),
-            Ok(Msg::Opened(name, s)) => self.arrive(ctx, New { name, track: Track::from_source(s), recorded: false }),
+            Ok(Msg::Opened(new)) => self.arrive(ctx, new),
             Ok(Msg::Fits(clip, r)) => {
                 if let Some(d) = &mut self.doc {
                     let at = r.start;
@@ -387,10 +426,16 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Msg::Saved(name, t)) => self.saved(name, t),
             #[cfg(target_arch = "wasm32")]
-            Ok(Msg::Download(name, what, bytes)) => match platform::download(&name, what.2.mime(), &bytes) {
-                Ok(()) => self.saved(name, whole(what)),
-                Err(e) => self.say(e, true),
-            },
+            Ok(Msg::Download(name, what, bits)) => {
+                let mime = match &what.to {
+                    To::Sound(f, _) => f.mime(),
+                    To::Film(f) => f.mime(),
+                };
+                match platform::download(&name, mime, what.to.from(), &bits) {
+                    Ok(()) => self.saved(name, what.whole()),
+                    Err(e) => self.say(e, true),
+                }
+            }
         }
     }
 
@@ -398,9 +443,9 @@ impl App {
     pub fn write(&mut self, ctx: &egui::Context, path: std::path::PathBuf, what: Wanted) {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.start(ctx, format!("saving {name}"), move |tick| async move {
-            let bytes = encode::encode(&tick, &what.0, what.1.clone(), what.2, &what.3).await?;
-            platform::write(&path, &bytes).map_err(|e| Fail::because(format!("could not save: {e}")))?;
-            Ok(Msg::Saved(name, whole(what)))
+            let bits = what.bits(&tick).await?;
+            platform::write(&path, what.to.from(), &bits).map_err(|e| Fail::because(format!("could not save: {e}")))?;
+            Ok(Msg::Saved(name, what.whole()))
         });
         self.saving = true;
     }
@@ -419,7 +464,7 @@ impl App {
         }
     }
 
-    fn show_new(&mut self, ctx: &egui::Context, New { name, track, recorded }: New) {
+    fn show_new(&mut self, ctx: &egui::Context, New { name, track, film, recorded }: New) {
         self.stop();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} - snick")));
         self.export.name.clear();
@@ -427,6 +472,8 @@ impl App {
             "wav" | "aif" | "aiff" => Kind::Wav,
             "flac" => Kind::Flac,
             "opus" => Kind::Opus,
+            "m4a" | "m4b" | "aac" => Kind::M4a,
+            _ if film.is_some() => Kind::Film,
             _ => Kind::Mp3,
         };
         if recorded {
@@ -435,7 +482,9 @@ impl App {
             d.edit("record", track, None, 0);
             self.doc = Some(d);
         } else {
-            self.doc = Some(Doc::new(name, track));
+            let mut d = Doc::new(name, track);
+            d.film = film.map(Arc::new);
+            self.doc = Some(d);
         }
     }
 
@@ -651,15 +700,20 @@ impl App {
     }
 
     pub fn recorded(&mut self, ctx: &egui::Context, s: Source) {
-        self.arrive(ctx, New { name: "recording".into(), track: Track::from_source(s), recorded: true });
+        self.arrive(ctx, New { name: "recording".into(), track: Track::from_source(s), film: None, recorded: true });
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     fn save(&mut self, ctx: &egui::Context) {
         let Some(d) = &self.doc else { return };
         let x = &self.export;
-        let format = self.format();
-        let what = (d.track.clone(), if x.only_sel { d.target() } else { 0..d.track.len() }, format, d.tags.clone());
+        let film = d.film.clone().filter(|_| x.kind == Kind::Film);
+        if film.as_ref().is_some_and(|f| f.len != d.track.len()) {
+            return;
+        }
+        let part = if x.only_sel && film.is_none() { d.target() } else { 0..d.track.len() };
+        let to = film.map_or_else(|| To::Sound(self.format(), d.tags.clone()), To::Film);
+        let what = Wanted { track: d.track.clone(), part, to };
         let name = if x.name.trim().is_empty() { "sound".into() } else { x.name.trim().replace(['/', '\\', ':'], "-") };
         self.export.open = false;
         #[cfg(not(target_arch = "wasm32"))]
@@ -668,10 +722,10 @@ impl App {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let shown = format!("{name}.{}", format.ending());
+            let shown = format!("{name}.{}", what.to.ending());
             self.start(ctx, format!("saving {shown}"), move |tick| async move {
-                let bytes = encode::encode(&tick, &what.0, what.1.clone(), format, &what.3).await?;
-                Ok(Msg::Download(shown, what, bytes))
+                let bits = what.bits(&tick).await?;
+                Ok(Msg::Download(shown, what, bits))
             });
             self.saving = true;
         }
@@ -680,7 +734,8 @@ impl App {
     fn format(&self) -> Format {
         let x = &self.export;
         match x.kind {
-            Kind::Mp3 => Format::Mp3 { kbps: x.kbps.max(96) },
+            Kind::Mp3 | Kind::Film => Format::Mp3 { kbps: x.kbps.max(96) },
+            Kind::M4a => Format::M4a { kbps: x.kbps.clamp(96, 256) },
             Kind::Wav => Format::Wav { bits: x.bits },
             Kind::Flac => Format::Flac { bits: x.bits.min(24) },
             Kind::Opus => Format::Opus { kbps: x.kbps.min(192) },
@@ -852,7 +907,7 @@ impl App {
     fn export_panel(&mut self, ctx: &egui::Context, r: &egui::Response) {
         let (t, format) = (self.theme, self.format());
         let Some(d) = &self.doc else { return };
-        let (track, sel) = (d.track.clone(), d.sel.clone());
+        let (track, sel, film) = (d.track.clone(), d.sel.clone(), d.film.clone());
         let x = &mut self.export;
         let mut open = x.open;
         let mut go = false;
@@ -870,8 +925,21 @@ impl App {
                 all.store(ui.ctx(), name.response.id);
             }
             ui.add_space(2.0);
-            w::choose(ui, &t, &mut x.kind, &[(Kind::Mp3, "mp3"), (Kind::Wav, "wav"), (Kind::Flac, "flac"), (Kind::Opus, "opus")]);
+            let kinds = [
+                (Kind::Film, "video"),
+                (Kind::Mp3, "mp3"),
+                (Kind::M4a, "m4a"),
+                (Kind::Wav, "wav"),
+                (Kind::Flac, "flac"),
+                (Kind::Opus, "opus"),
+            ];
+            w::choose(ui, &t, &mut x.kind, &kinds[film.is_none() as usize..]);
             match x.kind {
+                Kind::Film => false,
+                Kind::M4a => {
+                    x.kbps = x.kbps.clamp(96, 256);
+                    w::choose(ui, &t, &mut x.kbps, &[(96, "small"), (128, "good"), (192, "better"), (256, "best")])
+                }
                 Kind::Mp3 => {
                     x.kbps = x.kbps.max(128);
                     w::choose(ui, &t, &mut x.kbps, &[(128, "small"), (192, "good"), (256, "better"), (320, "best")])
@@ -886,19 +954,28 @@ impl App {
                     w::choose(ui, &t, &mut x.bits, &[(16, "16 bit"), (24, "24 bit")])
                 }
             };
-            if let Some(s) = &sel {
+            let film = film.filter(|_| x.kind == Kind::Film);
+            if let Some(s) = sel.as_ref().filter(|_| film.is_none()) {
                 w::check(ui, &t, &mut x.only_sel, &format!("only the selection, {}", span(s.len() as f64 / track.rate as f64)));
             }
-            let part = sel.filter(|_| x.only_sel).unwrap_or(0..track.len());
+            let part = sel.filter(|_| x.only_sel && film.is_none()).unwrap_or(0..track.len());
             let peak = (0..track.channels).map(|c| track.overview(c, part.clone())).map(|b| b.hi.max(-b.lo)).fold(0.0, f32::max);
             if peak > 1.001 && format != (Format::Wav { bits: 32 }) {
                 ui.label(RichText::new("this is too loud and will crackle. loudness fixes that.").size(12.5).color(t.accent));
             }
-            let size = format.size(&track, part.len());
+            let off = film.as_ref().map_or(0, |f| track.len() as i64 - f.len as i64);
+            if off != 0 {
+                let by = format!("{} {}", span(off.unsigned_abs() as f64 / track.rate as f64), if off < 0 { "shorter" } else { "longer" });
+                let text = format!("the sound is {by} now and no longer fits the picture. undo that, or save it as a sound file.");
+                ui.label(RichText::new(text).size(12.5).color(t.accent));
+            } else if film.is_some() {
+                ui.label(RichText::new("only the sound changes. the picture stays exactly as it is.").size(12.5).color(t.soft));
+            }
+            let size = film.map_or_else(|| format.size(&track, part.len()), |f| f.size(track.seconds(), track.channels));
             let size = if size < 1e6 { format!("{:.0} kb", size / 1e3) } else { format!("{:.1} mb", size / 1e6) };
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                go = w::button(ui, &t, icons::DOWNLOAD_SIMPLE, "save", true).clicked() || enter(ui);
+                ui.add_enabled_ui(off == 0, |ui| go = w::button(ui, &t, icons::DOWNLOAD_SIMPLE, "save", true).clicked() || enter(ui));
                 ui.label(RichText::new(format!("about {size}")).size(12.5).color(t.faint));
             });
         });
@@ -1670,7 +1747,7 @@ impl eframe::App for App {
                     Job::start(ui.ctx(), "", |_| async { Ok(Msg::Picked(answer.await.ok_or(Fail::Stopped)?.into())) })
                 }
                 Dialog::Save(name, what) => {
-                    let answer = platform::ask_where(window, &name, what.2.ending());
+                    let answer = platform::ask_where(window, &name, what.to.ending());
                     Job::start(ui.ctx(), "", |_| async { Ok(Msg::SaveTo(answer.await.ok_or(Fail::Stopped)?.into(), what)) })
                 }
             });

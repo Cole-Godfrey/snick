@@ -3,8 +3,11 @@
 use snick::{
     audio::Source,
     decode,
+    effects::{Effect, apply},
     encode::{Format, encode},
     job::{Fail, Tick, wait},
+    movie::Film,
+    platform::{Input, write},
     tags::Tags,
     track::Track,
 };
@@ -27,7 +30,7 @@ fn song(rate: u32, channels: usize) -> Track {
 }
 
 fn open(bytes: Vec<u8>, name: &str) -> Result<Track, Fail> {
-    wait(decode::open(&Tick::quiet(), Box::new(Cursor::new(bytes)), name)).map(Track::from_source)
+    wait(decode::open(&Tick::quiet(), Box::new(Cursor::new(bytes)), name)).map(|(t, _)| t)
 }
 
 /// how much stronger the sound is than the difference, in decibels
@@ -56,6 +59,7 @@ fn every_format_survives_a_round_trip() {
             (Format::Flac { bits: 16 }, 75.0),
             (Format::Mp3 { kbps: 192 }, 30.0),
             (Format::Opus { kbps: 128 }, 20.0),
+            (Format::M4a { kbps: 128 }, 30.0),
         ] {
             let bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f, &Tags::default())).unwrap();
             let back = open(bytes, &format!("x.{}", f.ending())).unwrap();
@@ -75,7 +79,7 @@ fn every_format_survives_a_round_trip() {
 fn unusual_rates_can_be_saved_too() {
     for rate in [8_000, 22_050, 96_000] {
         let t = song(rate, 1);
-        for f in [Format::Mp3 { kbps: 128 }, Format::Mp3 { kbps: 320 }, Format::Opus { kbps: 64 }] {
+        for f in [Format::Mp3 { kbps: 128 }, Format::Mp3 { kbps: 320 }, Format::Opus { kbps: 64 }, Format::M4a { kbps: 256 }] {
             let bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f, &Tags::default())).unwrap();
             let back = open(bytes, "x").unwrap();
             assert_eq!(back.len(), back.rate as usize * 3, "{f:?} at {rate}");
@@ -102,9 +106,9 @@ fn title_and_cover_stay_when_saving() {
         ("DATE", "1810".into()),
         ("COMMENT", "🎹 x".into()),
     ];
-    let tags = Tags { text, cover: Some(("image/png".into(), b"\x89PNG\r\n\x1a\n".repeat(9000))) };
+    let tags = Tags { text, cover: Some(("image/png".into(), include_bytes!("../assets/icon.png").to_vec())) };
     let t = song(44_100, 1);
-    for f in [Format::Mp3 { kbps: 128 }, Format::Flac { bits: 16 }, Format::Opus { kbps: 64 }] {
+    for f in [Format::Mp3 { kbps: 128 }, Format::Flac { bits: 16 }, Format::Opus { kbps: 64 }, Format::M4a { kbps: 128 }] {
         let bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f, &tags)).unwrap();
         let back = open(bytes, &format!("x.{}", f.ending())).unwrap();
         let got = back.sources().next().unwrap().tags.clone();
@@ -131,6 +135,55 @@ fn odd_files_open_right() {
         let want = if name == "four.wav" { vec![0.0, 0.125] } else { vec![0.125] };
         assert!(loud.len() == want.len() && loud.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.02), "{name}: {loud:?}");
     }
+}
+
+/// what a player would play, not everything that is still in the file
+#[test]
+fn videos_open_the_way_they_were_cut() {
+    let whole = open(include_bytes!("odd/film.mp4").to_vec(), "film.mp4").unwrap();
+    assert_eq!(whole.len(), 44_100 * 3);
+    let cut = open(include_bytes!("odd/trimmed.mov").to_vec(), "trimmed.mov").unwrap();
+    assert_eq!(cut.len(), 44_100 * 3 / 2);
+    assert!(closeness(&cut, &whole.slice(33_075..33_075 + cut.len())) > 60.0);
+    // this one starts late, and nothing was recorded for a second in the middle
+    let gaps = open(include_bytes!("odd/gaps.mp4").to_vec(), "gaps.mp4").unwrap();
+    let loud = |from: f64, to: f64| {
+        gaps.render((from * 44_100.0) as usize..(to * 44_100.0) as usize)[0].iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    assert!((gaps.seconds() - 3.0).abs() < 0.8, "{}", gaps.seconds());
+    assert_eq!(loud(0.0, 0.6), 0.0);
+    assert!(loud(0.8, 1.4) > 0.1 && loud(1.7, 2.4) < 0.01 && loud(2.7, 2.9) > 0.1);
+}
+
+#[test]
+fn new_sound_goes_back_into_a_video() {
+    let folder = std::env::temp_dir().join(format!("snick-film-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    for (name, bytes) in [
+        ("film.mp4", &include_bytes!("odd/film.mp4")[..]),
+        ("trimmed.mov", include_bytes!("odd/trimmed.mov")),
+        ("gaps.mp4", include_bytes!("odd/gaps.mp4")),
+    ] {
+        let path = folder.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let input = Input::Path(path.clone());
+        let (t, movie) = wait(decode::open(&Tick::quiet(), input.open().unwrap(), name)).unwrap();
+        let film = Film::new(input, &movie.unwrap(), t.len()).unwrap();
+        let quiet = wait(apply(&Tick::quiet(), &t, 0..t.len(), Effect::Volume { db: -6.0 })).unwrap().track;
+        // the second time it is written over itself
+        for _ in 0..2 {
+            let bits = wait(film.with_sound(&Tick::quiet(), &quiet)).unwrap();
+            write(&path, Some(film.input()), &bits).unwrap();
+            let back = open(std::fs::read(&path).unwrap(), name).unwrap();
+            assert_eq!(back.len(), t.len(), "{name}");
+            assert!(closeness(&quiet, &back) > 15.0, "{name}: {}", closeness(&quiet, &back));
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        std::fs::write(&path, include_bytes!("odd/four.wav")).unwrap();
+        assert!(wait(film.with_sound(&Tick::quiet(), &quiet)).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 /// some sound does not get smaller as 24 bit flac, but it may not grow either

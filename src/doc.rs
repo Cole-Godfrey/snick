@@ -1,6 +1,6 @@
 //! an open file: the track, what is selected, and everything that can be undone
 
-use crate::{tags::Tags, track::Track, wave::View};
+use crate::{movie::Film, tags::Tags, track::Track, wave::View};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -21,6 +21,8 @@ struct Step {
 pub struct Doc {
     pub name: String,
     pub tags: Arc<Tags>,
+    /// the video this is the sound of
+    pub film: Option<Arc<Film>>,
     pub track: Track,
     pub sel: Option<Range<usize>>,
     pub cursor: usize,
@@ -40,6 +42,7 @@ impl Doc {
         Doc {
             name: name.into(),
             tags,
+            film: None,
             saved: track.clone(),
             track,
             sel: None,

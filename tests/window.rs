@@ -5,7 +5,15 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
-use snick::{app::App, audio::Source, doc::Doc, encode, job, platform::Input, tags::Tags, track::Track};
+use snick::{
+    app::{App, To, Wanted},
+    audio::Source,
+    doc::Doc,
+    encode, job,
+    platform::Input,
+    tags::Tags,
+    track::Track,
+};
 
 struct Test(Harness<'static, Option<App>>);
 
@@ -53,7 +61,7 @@ impl Test {
         let t = Track::from_source(tone(seconds));
         let wav = encode::Format::Wav { bits: 16 };
         let bytes = job::wait(encode::encode(&job::Tick::quiet(), &t, 0..t.len(), wav, &Tags::default())).unwrap();
-        self.change(|app, ctx| app.load(ctx, Input::Bytes(name.into(), bytes)));
+        self.change(|app, ctx| app.load(ctx, Input::Bytes(name.into(), bytes.into())));
         self.wait();
     }
 
@@ -380,6 +388,26 @@ fn a_low_window_works_too() {
 }
 
 #[test]
+fn a_video_can_be_saved_until_its_sound_gets_shorter() {
+    let mut t = Test::new();
+    t.change(|app, ctx| app.load(ctx, Input::Bytes("film.mp4".into(), include_bytes!("odd/film.mp4")[..].into())));
+    t.wait();
+    t.key(Modifiers::COMMAND, Key::S);
+    assert!(t.sees("the picture stays exactly as it is"));
+    t.key(Modifiers::NONE, Key::Escape);
+    t.drag(pos2(300.0, 300.0), pos2(400.0, 300.0));
+    t.key(Modifiers::NONE, Key::M);
+    t.key(Modifiers::COMMAND, Key::S);
+    assert!(t.sees("the picture stays exactly as it is"));
+    t.key(Modifiers::NONE, Key::Escape);
+    t.key(Modifiers::NONE, Key::Delete);
+    t.key(Modifiers::COMMAND, Key::S);
+    assert!(t.sees("shorter now and no longer fits"));
+    t.click("m4a");
+    assert!(!t.sees("no longer fits"));
+}
+
+#[test]
 fn buttons_never_cover_each_other() {
     let mut t = Test::open();
     for wide in [320.0, 349.0, 351.0, 360.0, 390.0, 480.0, 560.0, 700.0, 844.0, 1180.0] {
@@ -407,7 +435,8 @@ fn closing_waits_for_a_file_that_is_being_saved() {
     std::fs::write(&path, "old").unwrap();
     let mut t = Test::new();
     t.load("a.wav", 60);
-    let what = (t.doc().track.clone(), 0..t.doc().track.len(), encode::Format::Mp3 { kbps: 192 }, Default::default());
+    let track = t.doc().track.clone();
+    let what = Wanted { part: 0..track.len(), track, to: To::Sound(encode::Format::Mp3 { kbps: 192 }, Default::default()) };
     t.change(|app, ctx| app.write(ctx, path.clone(), what));
     assert!(!t.closes());
     let mut closed = false;

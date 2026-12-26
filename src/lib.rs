@@ -7,6 +7,7 @@ pub mod effects;
 pub mod encode;
 pub mod icons;
 pub mod job;
+pub mod movie;
 pub mod platform;
 pub mod player;
 pub mod record;

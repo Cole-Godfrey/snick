@@ -10,19 +10,19 @@ pub struct Tags {
     pub cover: Option<(String, Vec<u8>)>,
 }
 
-/// the names above, and what they are called in mp3 files
-const NAMES: &[(&str, &str)] = &[
-    ("TITLE", "TIT2"),
-    ("ARTIST", "TPE1"),
-    ("ALBUM", "TALB"),
-    ("ALBUMARTIST", "TPE2"),
-    ("TRACKNUMBER", "TRCK"),
-    ("DISCNUMBER", "TPOS"),
-    ("DATE", "TYER"),
-    ("GENRE", "TCON"),
-    ("COMPOSER", "TCOM"),
-    ("COPYRIGHT", "TCOP"),
-    ("COMMENT", "COMM"),
+/// the names above, and what they are called in mp3 and in m4a files
+const NAMES: &[(&str, &str, &[u8; 4])] = &[
+    ("TITLE", "TIT2", b"\xa9nam"),
+    ("ARTIST", "TPE1", b"\xa9ART"),
+    ("ALBUM", "TALB", b"\xa9alb"),
+    ("ALBUMARTIST", "TPE2", b"aART"),
+    ("TRACKNUMBER", "TRCK", b"trkn"),
+    ("DISCNUMBER", "TPOS", b"disk"),
+    ("DATE", "TYER", b"\xa9day"),
+    ("GENRE", "TCON", b"\xa9gen"),
+    ("COMPOSER", "TCOM", b"\xa9wrt"),
+    ("COPYRIGHT", "TCOP", b"cprt"),
+    ("COMMENT", "COMM", b"\xa9cmt"),
 ];
 
 fn named(t: &Tag) -> Option<(&'static str, String)> {
@@ -94,11 +94,10 @@ impl Tags {
             o.extend_from_slice(&[0, 0]);
             o.extend_from_slice(body);
         };
-        let all = |name: &str| self.text.iter().filter(|t| t.0 == name).map(|t| t.1.as_str()).collect::<Vec<_>>().join("; ");
-        for (name, id) in NAMES {
-            let mut text = all(name);
+        for (name, id, _) in NAMES {
+            let mut text = self.all(name);
             if let Some(what) = name.strip_suffix("NUMBER")
-                && let total = all(&format!("{what}TOTAL"))
+                && let total = self.all(&format!("{what}TOTAL"))
                 && !total.is_empty()
             {
                 text = format!("{text}/{total}");
@@ -120,6 +119,42 @@ impl Tags {
         // seven bits per byte
         let size = [21, 14, 7, 0].map(|by| (o.len() >> by) as u8 & 127);
         [b"ID3\x03\0\0", &size[..], &o].concat()
+    }
+
+    /// all that a file says about one thing
+    fn all(&self, name: &str) -> String {
+        self.text.iter().filter(|t| t.0 == name).map(|t| t.1.as_str()).collect::<Vec<_>>().join("; ")
+    }
+
+    /// what m4a files have
+    pub fn ilst(&self) -> Vec<u8> {
+        let mut o = vec![];
+        let mut add = |id: &[u8; 4], kind: u32, body: &[u8]| {
+            o.extend_from_slice(&(body.len() as u32 + 24).to_be_bytes());
+            o.extend_from_slice(id);
+            o.extend_from_slice(&(body.len() as u32 + 16).to_be_bytes());
+            o.extend_from_slice(b"data");
+            o.extend_from_slice(&kind.to_be_bytes());
+            o.extend_from_slice(&[0; 4]);
+            o.extend_from_slice(body);
+        };
+        for (name, _, id) in NAMES {
+            let text = self.all(name);
+            if text.is_empty() {
+                continue;
+            }
+            let Some(what) = name.strip_suffix("NUMBER") else {
+                add(id, 1, text.as_bytes());
+                continue;
+            };
+            let number = |text: String| text.split('/').next().and_then(|n| n.trim().parse::<u16>().ok()).unwrap_or(0).to_be_bytes();
+            let (n, of) = (number(text), number(self.all(&format!("{what}TOTAL"))));
+            add(id, 0, &[0, 0, n[0], n[1], of[0], of[1], 0, 0]);
+        }
+        if let Some((kind, picture)) = &self.cover {
+            add(b"covr", if kind == "image/png" { 14 } else { 13 }, picture);
+        }
+        o
     }
 
     /// what flac and opus files have

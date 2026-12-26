@@ -1,11 +1,13 @@
 //! picking and saving files, which works differently on the desktop and in a browser
 
-use std::sync::mpsc::Sender;
+use crate::movie::Bit;
+use std::sync::{Arc, mpsc::Sender};
 
+#[derive(Clone)]
 pub enum Input {
     #[cfg(not(target_arch = "wasm32"))]
     Path(std::path::PathBuf),
-    Bytes(String, Vec<u8>),
+    Bytes(String, Arc<[u8]>),
     /// nothing when the browser could not read it
     #[cfg(target_arch = "wasm32")]
     File(String, Option<web::Buffer>),
@@ -22,13 +24,15 @@ impl Input {
         }
     }
 
-    pub fn open(self) -> std::io::Result<Box<dyn symphonia::core::io::MediaSource>> {
+    pub fn open(&self) -> std::io::Result<Box<dyn symphonia::core::io::MediaSource>> {
         Ok(match self {
             #[cfg(not(target_arch = "wasm32"))]
             Input::Path(p) => Box::new(std::fs::File::open(p)?),
-            Input::Bytes(_, b) => Box::new(std::io::Cursor::new(b)),
+            Input::Bytes(_, b) => Box::new(std::io::Cursor::new(b.clone())),
             #[cfg(target_arch = "wasm32")]
-            Input::File(_, b) => Box::new(b.ok_or_else(|| std::io::Error::other("the browser cannot read it, maybe it is too big"))?),
+            Input::File(_, b) => {
+                Box::new(b.clone().ok_or_else(|| std::io::Error::other("the browser cannot read it, maybe it is too big"))?)
+            }
         })
     }
 }
@@ -63,16 +67,40 @@ pub fn ask_where(window: &eframe::Frame, name: &str, ending: &str) -> Answer {
 }
 
 /// puts a new file in place of an old one only once it is complete,
-/// so that a full disk does not cost both
+/// so that a full disk does not cost both. `from` is the file that old bits come from.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::{fs, io::Write};
+pub fn write(path: &std::path::Path, from: Option<&Input>, bits: &[Bit]) -> std::io::Result<()> {
+    use std::{
+        fs,
+        io::{self, Read, Seek, SeekFrom, Write},
+    };
+    let fill = |f: &mut fs::File| {
+        let mut old = from.map(Input::open).transpose()?;
+        for b in bits {
+            match (b, &mut old) {
+                (Bit::New(b), _) => f.write_all(b)?,
+                (Bit::Old(r), Some(old)) => {
+                    old.seek(SeekFrom::Start(r.start))?;
+                    if io::copy(&mut Read::take(old, b.size()), f)? < b.size() {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                }
+                _ => return Err(io::ErrorKind::NotFound.into()),
+            }
+        }
+        f.sync_all()
+    };
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.into());
     let mut part = path.clone().into_os_string();
-    part.push(".snick-part");
-    // the folder may only allow changing files that are there already
-    let Ok(mut f) = fs::File::create_new(&part) else { return fs::write(&path, bytes) };
-    let done = f.write_all(bytes).and_then(|()| f.sync_all()).and_then(|()| {
+    part.push(format!(".{}.snick-part", std::process::id()));
+    let mut f = match fs::File::create_new(&part) {
+        Ok(f) => f,
+        // the folder may only allow changing files that are there already,
+        // but a file cannot be read and written at the same time
+        Err(e) if from.is_some_and(|i| matches!(i, Input::Path(p) if fs::canonicalize(p).is_ok_and(|p| p == path))) => return Err(e),
+        Err(_) => return fill(&mut fs::File::create(&path)?),
+    };
+    let done = fill(&mut f).and_then(|()| {
         if let Ok(old) = fs::metadata(&path) {
             let _ = fs::set_permissions(&part, old.permissions());
         }
@@ -151,6 +179,7 @@ mod web {
     use wasm_bindgen::{JsCast, JsValue, prelude::*};
 
     /// a file in the browser's own memory. it is read from there bit by bit, because ours is small.
+    #[derive(Clone)]
     pub struct Buffer {
         data: js_sys::Uint8Array,
         at: u64,
@@ -230,12 +259,20 @@ mod web {
         input.click();
     }
 
-    pub fn download(name: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
+    pub fn download(name: &str, mime: &str, from: Option<&Input>, bits: &[Bit]) -> Result<(), String> {
         let go = || -> Result<(), JsValue> {
-            let part = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
+            let parts = js_sys::Array::new();
+            for b in bits {
+                let part = match (b, from) {
+                    (Bit::New(b), _) => js_sys::Uint8Array::from(&b[..]),
+                    (Bit::Old(r), Some(Input::File(_, Some(f)))) => f.data.subarray(r.start as u32, r.end as u32),
+                    _ => return Err(JsValue::NULL),
+                };
+                parts.push(&part);
+            }
             let o = web_sys::BlobPropertyBag::new();
             o.set_type(mime);
-            let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&part, &o)?;
+            let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &o)?;
             let url = web_sys::Url::create_object_url_with_blob(&blob)?;
             let a: web_sys::HtmlAnchorElement = document().create_element("a")?.unchecked_into();
             a.set_href(&url);

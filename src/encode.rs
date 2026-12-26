@@ -15,6 +15,7 @@ pub enum Format {
     Wav { bits: u32 },
     Flac { bits: u32 },
     Opus { kbps: u32 },
+    M4a { kbps: u32 },
 }
 
 impl Format {
@@ -24,6 +25,7 @@ impl Format {
             Format::Wav { .. } => "wav",
             Format::Flac { .. } => "flac",
             Format::Opus { .. } => "opus",
+            Format::M4a { .. } => "m4a",
         }
     }
 
@@ -34,6 +36,7 @@ impl Format {
             Format::Flac { .. } => "audio/flac",
             // firefox would call it .ogg if it knew
             Format::Opus { .. } => "application/octet-stream",
+            Format::M4a { .. } => "audio/mp4",
         }
     }
 
@@ -44,6 +47,7 @@ impl Format {
         match *self {
             Format::Mp3 { kbps } => secs * mp3_kbps(kbps, t.channels) as f64 * 125.0,
             Format::Opus { kbps } => secs * kbps as f64 * 125.0,
+            Format::M4a { kbps } => secs * aac_kbps(kbps, t.channels) as f64 * 125.0,
             Format::Wav { bits } => raw(bits) + 44.0,
             Format::Flac { bits } => raw(bits) * 0.6,
         }
@@ -59,6 +63,7 @@ pub async fn encode(tick: &Tick, t: &Track, r: Range<usize>, f: Format, tags: &T
         Format::Flac { bits } => flac(tick, t, r, bits, tags).await,
         Format::Mp3 { kbps } => mp3(tick, t, r, kbps, tags).await,
         Format::Opus { kbps } => opus(tick, t, r, kbps, tags).await,
+        Format::M4a { kbps } => Ok(aac(tick, t, r, aac_kbps(kbps, t.channels)).await?.m4a(tags)),
     }
 }
 
@@ -239,6 +244,15 @@ impl<'a> Feed<'a> {
     }
 }
 
+/// the rate that mp3 and aac files get
+fn usual(rate: u32) -> u32 {
+    match rate {
+        r @ (44_100 | 48_000) => r,
+        r if r % 11_025 == 0 => 44_100,
+        _ => 48_000,
+    }
+}
+
 /// a single channel cannot fill more than this, and some players stumble over the rest
 fn mp3_kbps(kbps: u32, channels: usize) -> u32 {
     if channels == 1 { kbps.min(256) } else { kbps }
@@ -246,11 +260,7 @@ fn mp3_kbps(kbps: u32, channels: usize) -> u32 {
 
 async fn mp3(tick: &Tick, t: &Track, r: Range<usize>, kbps: u32, tags: &Tags) -> Result<Vec<u8>, Fail> {
     use shine_rs::{Mp3Encoder, Mp3EncoderConfig, StereoMode};
-    let rate = match t.rate {
-        r @ (44_100 | 48_000) => r,
-        r if r % 11_025 == 0 => 44_100,
-        _ => 48_000,
-    };
+    let rate = usual(t.rate);
     let x = Feed::new(t, r, rate);
     let ch = t.channels;
     let kbps = mp3_kbps(kbps, ch);
@@ -349,6 +359,47 @@ async fn opus(tick: &Tick, t: &Track, r: Range<usize>, kbps: u32, tags: &Tags) -
         }
     }
     Ok(o.out)
+}
+
+fn aac_kbps(kbps: u32, channels: usize) -> u32 {
+    if channels == 1 { kbps / 2 } else { kbps }
+}
+
+/// sound for mp4 and m4a files, which still has to be put into one
+pub struct Aac {
+    pub rate: u32,
+    pub channels: usize,
+    /// what a decoder has to know
+    pub head: Vec<u8>,
+    /// how many samples to throw away at the start
+    pub skip: usize,
+    /// how many are left to be played
+    pub len: usize,
+    /// all frames, and how long each of them is
+    pub data: Vec<u8>,
+    pub sizes: Vec<u32>,
+}
+
+pub async fn aac(tick: &Tick, t: &Track, r: Range<usize>, kbps: u32) -> Result<Aac, Fail> {
+    let (rate, ch) = (usual(t.rate), t.channels);
+    let x = Feed::new(t, r, rate);
+    let mut e = ruaac::AacEncoder::new(&ruaac::EncoderOptions::new(rate, ch).bitrate(kbps * 1000)).map_err(Fail::because)?;
+    let (mut data, mut sizes, mut one) = (vec![], vec![], vec![]);
+    let mut frame = vec![0.0; Aac::FRAME * ch];
+    for at in (0..x.len).step_by(Aac::FRAME) {
+        x.read(at, &mut frame);
+        let apart: Vec<f32> = (0..ch).flat_map(|c| frame.iter().skip(c).step_by(ch).copied()).collect();
+        if e.encode(&apart, &mut one).map_err(Fail::because)? {
+            data.extend_from_slice(&one);
+            sizes.push(one.len() as u32);
+        }
+        tick.at(at as f32 / x.len as f32).await?;
+    }
+    while e.finish(&mut one).map_err(Fail::because)? {
+        data.extend_from_slice(&one);
+        sizes.push(one.len() as u32);
+    }
+    Ok(Aac { rate, channels: ch, head: e.config().to_bytes().to_vec(), skip: e.priming(), len: x.len, data, sizes })
 }
 
 struct Ogg {
