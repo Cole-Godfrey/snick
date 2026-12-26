@@ -1,7 +1,10 @@
 //! uses the app the way a person would
 
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, ViewportCommand, ViewportEvent, ViewportId, pos2, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, ViewportCommand, ViewportEvent, ViewportId, accesskit::Role, pos2, vec2};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use snick::{app::App, audio::Source, doc::Doc, encode, job, platform::Input, tags::Tags, track::Track};
 
 struct Test(Harness<'static, Option<App>>);
@@ -373,6 +376,26 @@ fn a_low_window_works_too() {
         t.wait();
         t.key(Modifiers::NONE, Key::S);
         t.key(Modifiers::NONE, Key::S);
+    }
+}
+
+#[test]
+fn buttons_never_cover_each_other() {
+    let mut t = Test::open();
+    for wide in [320.0, 349.0, 351.0, 360.0, 390.0, 480.0, 560.0, 700.0, 844.0, 1180.0] {
+        t.0.set_size(vec2(wide, 640.0));
+        t.wait();
+        t.drag(pos2(100.0, 200.0), pos2(150.0, 200.0));
+        let all: Vec<_> = t.0.query_all_by_role(Role::Button).map(|b| (b.accesskit_node().label(), b.rect())).collect();
+        assert!(all.len() > 15);
+        for (i, (a, r)) in all.iter().enumerate() {
+            for (b, q) in &all[i + 1..] {
+                assert!(!r.shrink(1.0).intersects(q.shrink(1.0)), "{wide}: {a:?} and {b:?}");
+            }
+        }
+        assert!(t.0.get_by_label("undo").rect().left() >= 0.0, "{wide}: undo is cut off");
+        let time = t.0.get_by_label_contains("0:0").rect();
+        assert!(all.iter().all(|(_, r)| !r.shrink(1.0).intersects(time)), "{wide}: the time");
     }
 }
 

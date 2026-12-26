@@ -793,13 +793,15 @@ impl App {
 
     fn top(&mut self, ui: &mut Ui) {
         let (t, ctx) = (self.theme, ui.ctx().clone());
-        let narrow = ui.available_width() < 560.0;
+        let (narrow, tiny) = (ui.available_width() < 560.0, ui.available_width() < 350.0);
         let ready = self.rec.is_none();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let (r, _) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::hover());
-            logo(ui.painter(), r, &t);
-            ui.add_space(4.0);
+            if !tiny || self.doc.is_none() || !ready {
+                let (r, _) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::hover());
+                logo(ui.painter(), r, &t);
+                ui.add_space(4.0);
+            }
             if !narrow || self.doc.is_none() || !ready {
                 ui.label(RichText::new("snick").font(egui::FontId::new(17.0, theme::bold())));
             }
@@ -829,8 +831,10 @@ impl App {
                     }
                 };
                 one(ui, icons::QUESTION, "keys and gestures", "?", self.help, true, Act::Help);
-                let (sun, name) = if t.dark { (icons::SUN, "light colours") } else { (icons::MOON, "dark colours") };
-                one(ui, sun, name, "", false, true, Act::Theme);
+                if !tiny {
+                    let (sun, name) = if t.dark { (icons::SUN, "light colours") } else { (icons::MOON, "dark colours") };
+                    one(ui, sun, name, "", false, true, Act::Theme);
+                }
                 one(ui, icons::FOLDER_OPEN, "open a file", &keys("O"), false, ready, Act::Open);
                 if let Some(d) = self.doc.as_ref().filter(|_| ready) {
                     one(ui, icons::CHART_BAR, "show the spectrum", "S", self.spectrum, true, Act::Spectrum);
@@ -914,7 +918,7 @@ impl App {
         let total = d.track.seconds();
         let sel = d.sel.clone();
         let free = self.job.is_none();
-        let (wide, narrow) = (ui.available_width() > 760.0, ui.available_width() < 480.0);
+        let (wide, narrow, tiny) = (ui.available_width() > 760.0, ui.available_width() < 480.0, ui.available_width() < 350.0);
         let mut hit = None;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -955,8 +959,10 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 one(ui, icons::ARROWS_OUT_LINE_HORIZONTAL, "show everything", "0", false, Act::ZoomAll);
-                one(ui, icons::MAGNIFYING_GLASS_PLUS, "zoom in", "+", false, Act::ZoomIn);
-                one(ui, icons::MAGNIFYING_GLASS_MINUS, "zoom out", "-", false, Act::ZoomOut);
+                if !tiny {
+                    one(ui, icons::MAGNIFYING_GLASS_PLUS, "zoom in", "+", false, Act::ZoomIn);
+                    one(ui, icons::MAGNIFYING_GLASS_MINUS, "zoom out", "-", false, Act::ZoomOut);
+                }
             });
         });
         if let Some(a) = hit {
@@ -1600,6 +1606,7 @@ impl App {
         };
         let mut pick = None;
         let m = egui::Modal::new(Id::unique("ask")).frame(card_frame(&t)).show(ctx, |ui| {
+            ui.set_max_width(ctx.content_rect().width() - 64.0);
             ui.label(RichText::new(title).font(egui::FontId::new(18.0, theme::bold())));
             ui.add_space(2.0);
             ui.label(RichText::new(text).size(13.5).color(t.soft));
