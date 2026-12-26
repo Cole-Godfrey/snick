@@ -95,16 +95,14 @@ pub async fn stretch(tick: &Tick, t: &Track, r: Range<usize>, speed: f64, out: &
     let n = (r.len() as f64 / speed).round() as usize;
     let hop = (t.rate as f64 * 0.022) as usize / C as usize * C as usize;
     let reach = (t.rate as f64 * 0.012) as isize;
-    // the part around `from`, with silence outside of the range
     let read = |c: usize, from: isize, x: &mut [f32]| {
-        x.fill(0.0);
-        let skip = (-from).max(0) as usize;
-        let from = from.max(0) as usize;
-        if skip < x.len() && from < r.len() {
-            let n = (x.len() - skip).min(r.len() - from);
-            t.read(c, r.start + from, &mut x[skip..skip + n]);
-        }
+        let at = r.start as isize + from;
+        let skip = (-at).clamp(0, x.len() as isize);
+        x[..skip as usize].fill(0.0);
+        t.read(c, (at + skip) as usize, &mut x[skip as usize..]);
     };
+    // slices after this one would have silence at their end
+    let last = ((t.len() - r.start) as isize - 2 * hop as isize).max(0);
     let mono = |from: isize, x: &mut Vec<f32>, len: usize| {
         x.clear();
         x.resize(len, 0.0);
@@ -128,16 +126,16 @@ pub async fn stretch(tick: &Tick, t: &Track, r: Range<usize>, speed: f64, out: &
     let (mut old, mut new, mut slice) = (vec![], vec![], vec![0.0; hop * 2]);
     let mut prev = 0isize;
     for (k, at) in (0..n).step_by(hop).enumerate() {
-        let want = (at as f64 * speed) as isize;
+        let want = ((at as f64 * speed) as isize).min(last);
         // where the slice before would have gone on
         let natural = prev + hop as isize;
         let from = if k == 0 {
             0
-        } else if speed == 1.0 && (natural - want).abs() <= reach {
+        } else if speed == 1.0 {
             natural
         } else {
             let begin = (want / C - reach / C - 1) * C;
-            let steps = reach / C * 2 + 1;
+            let steps = (reach / C * 2 + 1).min((last - begin) / C).max(1);
             mono(natural / C * C, &mut old, hop + C as usize);
             mono(begin, &mut new, (steps * C) as usize + hop + 3 * C as usize);
             let (small_old, small_new) = (coarse(&old[..hop]), coarse(&new));

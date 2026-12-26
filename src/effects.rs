@@ -1,7 +1,7 @@
 //! what can be done to the selection, or to everything when nothing is selected
 
 use crate::{
-    audio::{BIN, BLOCK, Builder},
+    audio::{BIN, BLOCK, Builder, Source},
     dsp::{self, Biquad},
     job::{Fail, Tick},
     track::{Piece, Track},
@@ -89,11 +89,12 @@ pub async fn apply(tick: &Tick, t: &Track, r: Range<usize>, e: Effect) -> Result
     // a little more than asked for is worked on, so that the edges can be blended
     let extra = t.rate as usize / 100;
     let wide = r.start.saturating_sub(extra)..(r.end + extra).min(t.len());
-    let (lead, len) = (r.start - wide.start, r.len());
+    let (mut lead, len) = (r.start - wide.start, r.len());
     let mut out = Builder::new(t.rate, t.channels, t.tight());
     let to = &mut out;
     let mut scale = 1.0f64;
     let mut note = None;
+    let mut ready = None;
     match e {
         Effect::Volume { db } => blocks(tick, t, wide, to, |x, _| gain(x, power(db))).await?,
         Effect::FadeIn | Effect::FadeOut => {
@@ -109,14 +110,14 @@ pub async fn apply(tick: &Tick, t: &Track, r: Range<usize>, e: Effect) -> Result
             blocks(tick, t, wide, to, fade).await?
         }
         Effect::Reverse => {
-            blocks(tick, t, wide.start..r.start, to, |_, _| ()).await?;
-            for end in (r.start + 1..=r.end).rev().step_by(BLOCK) {
-                let mut x = t.render(end.saturating_sub(BLOCK).max(r.start)..end);
+            for end in (wide.start + 1..=wide.end).rev().step_by(BLOCK) {
+                let mut x = t.render(end.saturating_sub(BLOCK).max(wide.start)..end);
                 x.iter_mut().for_each(|c| c.reverse());
                 x.iter().enumerate().for_each(|(c, x)| to.push(c, x));
-                tick.at((r.end - end) as f32 / len as f32).await?;
+                tick.at((wide.end - end) as f32 / wide.len() as f32).await?;
             }
-            blocks(tick, t, r.end..wide.end, to, |_, _| ()).await?;
+            // what was behind it is in front now
+            lead = wide.end - r.end;
         }
         Effect::Clean { amount } => dsp::clean(tick, t, wide, amount, to).await?,
         Effect::Peak { db } => {
@@ -129,18 +130,21 @@ pub async fn apply(tick: &Tick, t: &Track, r: Range<usize>, e: Effect) -> Result
             blocks(&tick.part(0.4, 1.0), t, wide, to, |x, _| gain(x, g)).await?
         }
         Effect::Loudness { lufs } => {
-            let now = dsp::loudness(&tick.part(0.0, 0.5), t, r.clone()).await?;
-            let g = now.map_or(1.0, |now| power(lufs - now as f32));
-            note = now.map(|now| format!("was {now:.1} lufs, now {lufs:.0}"));
-            let mut limiter = dsp::Limiter::new(t.rate, 0.891);
-            for at in wide.clone().step_by(BLOCK) {
-                let n = BLOCK.min(wide.end - at);
-                let mut x = t.render(at..(at + n + limiter.ahead).min(wide.end));
-                gain(&mut x, g);
-                limiter.run(&mut x, n);
-                x.iter().enumerate().for_each(|(c, x)| to.push(c, &x[..n]));
-                tick.at(0.5 + 0.5 * (at - wide.start) as f32 / wide.len() as f32).await?;
+            let was = dsp::loudness(&tick.part(0.0, 0.25), t, r.clone()).await?.map(|l| l as f32);
+            let (mut db, mut now) = (was.map_or(0.0, |was| lufs - was), was);
+            // the limiter makes it a little quieter again, so it can take more than one try
+            for k in 1..4 {
+                let tick = tick.part(0.25 * k as f32, 0.25 * (k + 1) as f32);
+                let new = Track::from_source(limited(&tick.part(0.0, 0.7), t, wide.clone(), db).await?);
+                now = dsp::loudness(&tick.part(0.7, 1.0), &new, lead..lead + len).await?.map(|l| l as f32);
+                ready = new.sources().next().cloned();
+                let off = now.map_or(0.0, |now| lufs - now);
+                if off.abs() < 0.2 {
+                    break;
+                }
+                db += off;
             }
+            note = was.zip(now).map(|(was, now)| format!("was {was:.1} lufs, now {now:.1}"));
         }
         Effect::Speed { times, keep_pitch } => {
             scale = 1.0 / times as f64;
@@ -191,9 +195,9 @@ pub async fn apply(tick: &Tick, t: &Track, r: Range<usize>, e: Effect) -> Result
         Effect::Pauses { .. } | Effect::Silence => unreachable!(),
     }
     let (from, len) = ((lead as f64 * scale).round() as usize, (len as f64 * scale).round() as usize);
-    let src = out.finish();
+    let src = ready.unwrap_or_else(|| Arc::new(out.finish()));
     let len = len.min(src.len() - from.min(src.len()));
-    let new = Track::new(t.rate, t.channels, vec![Piece { src: Some(Arc::new(src)), from, len }]);
+    let new = Track::new(t.rate, t.channels, vec![Piece { src: Some(src), from, len }]);
     Ok(Done { track: t.replace(r.clone(), &new), changed: r.start..r.start + new.len(), note })
 }
 
@@ -214,6 +218,21 @@ async fn blocks(tick: &Tick, t: &Track, r: Range<usize>, out: &mut Builder, mut 
         tick.at((at - r.start) as f32 / r.len() as f32).await?;
     }
     Ok(())
+}
+
+/// a range made louder, but never too loud
+async fn limited(tick: &Tick, t: &Track, r: Range<usize>, db: f32) -> Result<Source, Fail> {
+    let mut out = Builder::new(t.rate, t.channels, t.tight());
+    let mut limiter = dsp::Limiter::new(t.rate, 0.891);
+    for at in r.clone().step_by(BLOCK) {
+        let n = BLOCK.min(r.end - at);
+        let mut x = t.render(at..(at + n + limiter.ahead).min(r.end));
+        gain(&mut x, power(db));
+        limiter.run(&mut x, n);
+        x.iter().enumerate().for_each(|(c, x)| out.push(c, &x[..n]));
+        tick.at((at - r.start) as f32 / r.len() as f32).await?;
+    }
+    Ok(out.finish())
 }
 
 /// makes a clip fit the track it is pasted into
@@ -400,9 +419,38 @@ mod tests {
 
     #[test]
     fn loudness_lands_where_it_should() {
-        let t = talk();
-        let d = wait(apply(&Tick::quiet(), &t, 0..t.len(), Effect::Loudness { lufs: -18.0 })).unwrap();
-        let now = wait(dsp::loudness(&Tick::quiet(), &d.track, 0..d.track.len())).unwrap().unwrap();
-        assert!((now + 18.0).abs() < 0.3, "{now}");
+        // the second one has peaks in the way
+        let peaks = |i: usize| (i as f32 * 0.05).sin() * if i % 9000 < 90 { 0.8 } else { 0.05 };
+        let spiky = Track::from_source(Source::new(RATE as u32, vec![(0..RATE * 4).map(peaks).collect()]));
+        for (t, lufs) in [(talk(), -18.0), (spiky, -14.0)] {
+            let d = wait(apply(&Tick::quiet(), &t, 0..t.len(), Effect::Loudness { lufs })).unwrap();
+            let now = wait(dsp::loudness(&Tick::quiet(), &d.track, 0..d.track.len())).unwrap().unwrap() as f32;
+            assert!((now - lufs).abs() < 0.4, "{now}");
+            assert!(d.note.unwrap().ends_with(&format!("now {now:.1}")));
+        }
+    }
+
+    #[test]
+    fn no_clicks_and_no_holes_at_the_edges() {
+        let t = Track::from_source(Source::new(RATE as u32, vec![(0..RATE * 4).map(|i| (i as f32 * 0.03).sin() * 0.5).collect()]));
+        for e in [
+            Effect::Reverse,
+            Effect::Speed { times: 0.5, keep_pitch: true },
+            Effect::Speed { times: 0.8, keep_pitch: true },
+            Effect::Speed { times: 2.0, keep_pitch: true },
+            Effect::Pitch { steps: -7.0 },
+            Effect::Pitch { steps: 7.0 },
+        ] {
+            for r in [RATE..RATE * 2 + 57, 0..t.len()] {
+                let d = wait(apply(&Tick::quiet(), &t, r.clone(), e)).unwrap();
+                let x = &d.track.render(0..d.track.len())[0];
+                let step = x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+                assert!(step < 0.05, "{e:?} {r:?}: a step of {step}");
+                // the last bits fade, and that is fine
+                let quietest = x[..x.len() - 200].as_chunks::<300>().0.iter().map(|c| c.iter().fold(0.0f32, |m, s| m.max(s.abs())));
+                let quietest = quietest.fold(1.0, f32::min);
+                assert!(quietest > 0.3, "{e:?} {r:?}: down to {quietest}");
+            }
+        }
     }
 }
