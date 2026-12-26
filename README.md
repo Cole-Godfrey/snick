@@ -62,7 +62,7 @@ most frames of a video only say what changed since the one before, so after a cu
 
 this means some of what you cut out is still in there, hidden. if it's something nobody may see, encode the video once more, for example with [handbrake](https://handbrake.fr). some players also change the picture one frame early at a cut.
 
-it can save mp4 and mov. from mkv and webm it only takes the sound. the desktop version doesn't show the picture of av1 and vp9 videos yet, but it cuts them all the same.
+it can save mp4 and mov. from mkv and webm it only takes the sound. the desktop version doesn't show the picture of av1 and vp9 videos yet, but it cuts them all the same. the browser version only reads the sound into memory, so it can open videos of several gigabytes too.
 
 ## how it works
 
