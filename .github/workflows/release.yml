@@ -24,7 +24,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup update stable && rustup default stable
-      - run: mkdir out && python package/licenses.py "$(rustc -vV | sed -n 's/host: //p')" > licenses.txt
+      - run: |
+          mkdir out
+          python package/licenses.py "$(rustc -vV | sed -n 's/^host: //p')" > licenses.txt
 
       - if: runner.os == 'Linux'
         run: |
