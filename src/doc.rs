@@ -112,8 +112,12 @@ impl Doc {
         !self.track.same_as(&self.saved)
     }
 
-    pub fn mark_saved(&mut self) {
-        self.saved = self.track.clone();
+    /// `track` is on the disk now. there may have been more edits since, or even another file.
+    pub fn mark_saved(&mut self, track: Track) {
+        let steps = self.undo.iter().chain(&self.redo).map(|s| &s.track);
+        if steps.chain([&self.track]).any(|t| t.same_as(&track)) {
+            self.saved = track;
+        }
     }
 
     /// the name without its ending
@@ -154,5 +158,21 @@ mod tests {
         d.undo();
         d.edit("silence", t.clone(), None, 0);
         assert!(!d.can_redo());
+    }
+
+    #[test]
+    fn only_what_was_saved_counts_as_saved() {
+        let t = |n| Track::from_source(Source::new(1000, vec![vec![0.5; n]]));
+        let mut d = Doc::new("a.wav", t(1000));
+        d.edit("cut", d.track.remove(0..100), None, 0);
+        let saving = d.track.clone();
+        d.edit("cut", d.track.remove(0..100), None, 0);
+        d.mark_saved(saving);
+        assert!(d.changed());
+        d.undo();
+        assert!(!d.changed());
+        let mut other = Doc::new("b.wav", t(500));
+        other.mark_saved(d.track.clone());
+        assert!(!other.changed());
     }
 }

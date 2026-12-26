@@ -39,21 +39,31 @@ pub fn dropped(ctx: &egui::Context, file: egui::DroppedFileHandle, to: Sender<In
     ctx.request_repaint();
 }
 
+/// the window library cannot take files on wayland yet
 #[cfg(not(target_arch = "wasm32"))]
-pub fn pick(_ctx: &egui::Context, to: Sender<Input>) {
-    let all = rfd::FileDialog::new().add_filter("sound and video", crate::decode::ENDINGS);
-    if let Some(p) = all.pick_file() {
-        let _ = to.send(Input::Path(p));
-    }
+pub fn can_drop() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    cfg!(any(windows, target_os = "macos")) || !(set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"))
+}
+
+/// the path that was picked, once there is one. the window has to keep running until then,
+/// because some desktops take a window that waits for a crashed one.
+#[cfg(not(target_arch = "wasm32"))]
+pub type Answer = std::pin::Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pick(window: &eframe::Frame) -> Answer {
+    Box::pin(rfd::AsyncFileDialog::new().set_parent(window).add_filter("sound and video", crate::decode::ENDINGS).pick_file())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn ask_where(name: &str, ending: &str) -> Option<std::path::PathBuf> {
-    rfd::FileDialog::new().add_filter(ending, &[ending]).set_file_name(format!("{name}.{ending}")).save_file()
+pub fn ask_where(window: &eframe::Frame, name: &str, ending: &str) -> Answer {
+    let d = rfd::AsyncFileDialog::new().set_parent(window).add_filter(ending, &[ending]);
+    Box::pin(d.set_file_name(format!("{name}.{ending}")).save_file())
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use web::{download, dropped, guard_tab, pick};
+pub use web::{can_drop, download, dropped, guard_tab, pick};
 
 #[cfg(target_arch = "wasm32")]
 mod web {
@@ -111,6 +121,10 @@ mod web {
             let _ = to.send(Input::File(file.name(), data));
             ctx.request_repaint();
         });
+    }
+
+    pub fn can_drop() -> bool {
+        true
     }
 
     pub fn dropped(ctx: &egui::Context, file: egui::DroppedFileHandle, to: Sender<Input>) {

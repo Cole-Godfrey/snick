@@ -1,4 +1,4 @@
-// uses the site a little in the three big browsers: node tests/browsers.mjs url
+// uses the site a little in the three big browsers: node tests/real/browsers.mjs url
 import { chromium, firefox, webkit } from "playwright";
 import { mkdirSync } from "node:fs";
 

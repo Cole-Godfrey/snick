@@ -1,13 +1,13 @@
 name: try
-# starts the window on linux and windows and takes pictures of it, builds the arch package,
-# and uses the site in chrome, firefox and safari's engine
+# uses the real window on linux, mac and windows and takes pictures of it, builds the
+# arch package, and uses the site in chrome, firefox and safari's engine
 on: workflow_dispatch
 
 permissions:
   contents: read
 
 jobs:
-  window:
+  linux:
     runs-on: ubuntu-latest
     env:
       LIBGL_ALWAYS_SOFTWARE: 1
@@ -16,17 +16,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev xvfb imagemagick sway grim libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxi6
+          sudo apt-get install -y libasound2-dev libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxi6 \
+            xvfb openbox xdotool imagemagick sway grim wtype weston xdg-desktop-portal-gtk \
+            pipewire pipewire-alsa pipewire-pulse wireplumber pulseaudio-utils opus-tools
           cargo build --release --locked
-          mkdir pictures
-      - name: x11
+      - run: xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- tests/real/linux.sh x11 target/release/snick
+      - if: always()
+        run: dbus-run-session -- tests/real/linux.sh wayland target/release/snick
+      - name: a desktop that leaves the title bar to the app
+        if: always()
         run: |
-          xvfb-run -a -s "-screen 0 1280x800x24" sh -c '
-            target/release/snick assets/moon.opus & app=$!
-            sleep 6
-            import -window root pictures/x11.png
-            kill $app'
-      - name: wayland, with an omarchy theme that changes
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          weston --backend=headless --renderer=pixman --width=1280 --height=800 --debug --socket=wayland-9 & weston=$!
+          sleep 3
+          export WAYLAND_DISPLAY=wayland-9
+          target/release/snick assets/moon.opus & app=$!
+          sleep 5
+          weston-screenshooter
+          mv wayland-screenshot-*.png pictures/title-bar.png
+          kill $app $weston
+      - name: an omarchy theme that changes
+        if: always()
         run: |
           theme=~/.local/state/omarchy/current/theme
           mkdir -p $theme
@@ -39,15 +49,15 @@ jobs:
           export WAYLAND_DISPLAY=$(basename "$(ls $XDG_RUNTIME_DIR/wayland-? | head -1)")
           target/release/snick assets/moon.opus & app=$!
           sleep 5
-          grim pictures/wayland.png
+          grim pictures/theme.png
           curl -sSfo $theme/colors.toml $raw/gruvbox/colors.toml
           sleep 3
-          grim pictures/wayland-later.png
+          grim pictures/theme-later.png
           kill $app $sway
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: pictures
+          name: linux
           path: pictures
 
   windows:
@@ -62,27 +72,29 @@ jobs:
       - run: cargo build --release --locked
       # this machine has no graphics card. first see what the app says about that, then lend it one made of software
       - run: |
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          mkdir pictures
-          function look($name) {
-            $app = Start-Process target/release/snick.exe assets/moon.opus -PassThru
-            sleep 8
-            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $p = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-            [System.Drawing.Graphics]::FromImage($p).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-            $p.Save("$pwd/pictures/$name.png")
-            Stop-Process $app -ErrorAction Continue
-          }
-          look windows-without
+          tests/real/windows.ps1 target/release/snick.exe no-graphics-card
           gh release download 26.3.3 -R pal1000/mesa-dist-win -p $env:MESA
           if ((Get-FileHash $env:MESA).Hash -ne $env:HASH) { throw "not the file it should be" }
           7z x $env:MESA -omesa -y | Out-Null
           cp mesa/x64/*.dll target/release
-          look windows
+          tests/real/windows.ps1 target/release/snick.exe windows
       - if: always()
         uses: actions/upload-artifact@v7
         with:
           name: windows
+          path: pictures
+
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: tests/real/mac.sh target/release/snick
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mac
           path: pictures
 
   arch:
@@ -106,7 +118,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: npm install --no-save playwright && npx playwright install --with-deps
-      - run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} node tests/browsers.mjs https://cole-godfrey.github.io/snick/
+      - run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} node tests/real/browsers.mjs https://cole-godfrey.github.io/snick/
       - if: always()
         uses: actions/upload-artifact@v7
         with:

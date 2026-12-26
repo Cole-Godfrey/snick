@@ -28,6 +28,10 @@ cpal = "0.18.2"
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "links", "system_fonts", "wayland", "x11"] }
 rfd = "0.18.0"
 
+# gnome leaves the title bar to the app
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30.13", default-features = false, features = ["wayland-csd-adwaita"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
 wasm-bindgen = "0.2"

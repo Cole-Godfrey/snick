@@ -137,14 +137,21 @@ impl<T> Drop for Job<T> {
     }
 }
 
-/// runs work that never really waits for anything
+/// runs work on this thread until it is done
 pub fn wait<F: Future>(f: F) -> F::Output {
+    struct Wake(std::thread::Thread);
+    impl std::task::Wake for Wake {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Arc::new(Wake(std::thread::current())).into();
+    let mut cx = std::task::Context::from_waker(&waker);
     let mut f = std::pin::pin!(f);
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     loop {
         if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
             return v;
         }
-        std::thread::yield_now();
+        std::thread::park();
     }
 }

@@ -175,6 +175,19 @@ fn escape_closes_one_thing_at_a_time() {
 }
 
 #[test]
+fn enter_does_the_main_thing() {
+    let mut t = Test::open();
+    t.click("tone");
+    t.key(Modifiers::NONE, Key::Enter);
+    assert!(t.app().doc.as_ref().unwrap().changed());
+    assert!(t.0.query_by_label("treble").is_none());
+    t.key(Modifiers::COMMAND, Key::S);
+    assert!(t.0.query_by_label_contains("about").is_some());
+    t.key(Modifiers::NONE, Key::Enter);
+    assert!(t.0.query_by_label_contains("about").is_none());
+}
+
+#[test]
 fn fits_a_small_window() {
     let mut t = Test::open();
     for size in [vec2(420.0, 420.0), vec2(700.0, 500.0), vec2(2400.0, 1300.0)] {

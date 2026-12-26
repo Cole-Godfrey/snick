@@ -92,9 +92,28 @@ enum Msg {
     Changed(Effect, Done),
     Preview(Track, Range<usize>),
     #[cfg(not(target_arch = "wasm32"))]
-    Saved(String),
+    Picked(std::path::PathBuf),
+    #[cfg(not(target_arch = "wasm32"))]
+    SaveTo(std::path::PathBuf, Wanted),
+    #[cfg(not(target_arch = "wasm32"))]
+    Saved(String, Option<Track>),
     #[cfg(target_arch = "wasm32")]
-    Download(String, &'static str, Vec<u8>),
+    Download(String, Wanted, Vec<u8>),
+}
+
+/// what to save
+type Wanted = (Track, Range<usize>, Format);
+
+/// the track, unless only a part of it was saved
+fn whole((t, r, _): Wanted) -> Option<Track> {
+    (r == (0..t.len())).then_some(t)
+}
+
+/// a dialog of the system
+#[cfg(not(target_arch = "wasm32"))]
+enum Dialog {
+    Open,
+    Save(String, Wanted),
 }
 
 enum Ask {
@@ -188,6 +207,9 @@ pub struct App {
     born: Option<f64>,
     /// pauses that would go, for the version and setting they were found with
     cuts: (u64, u32, Option<Range<usize>>, Vec<Range<usize>>),
+    /// the dialog that should come up, and the one that is up
+    #[cfg(not(target_arch = "wasm32"))]
+    dialog: (Option<Dialog>, Option<Job<Msg>>),
     #[cfg(not(target_arch = "wasm32"))]
     may_close: bool,
 }
@@ -235,6 +257,8 @@ impl App {
             pics: Default::default(),
             born: None,
             cuts: (0, 0, None, vec![]),
+            #[cfg(not(target_arch = "wasm32"))]
+            dialog: (None, None),
             #[cfg(not(target_arch = "wasm32"))]
             may_close: false,
         }
@@ -292,10 +316,15 @@ impl App {
             self.job = None;
             self.finish(ctx, result);
         }
-        if self.job.is_none()
-            && self.ask.is_none()
-            && let Ok(input) = self.picks.1.try_recv()
-        {
+        if self.job.is_some() || self.ask.is_some() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(answer) = self.dialog.1.as_ref().and_then(Job::poll) {
+            self.dialog.1 = None;
+            return self.finish(ctx, answer);
+        }
+        if let Ok(input) = self.picks.1.try_recv() {
             self.load(ctx, input);
         }
     }
@@ -341,23 +370,31 @@ impl App {
                 self.preview = true;
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Ok(Msg::Saved(name)) => {
-                if let Some(d) = &mut self.doc {
-                    d.mark_saved();
-                }
-                self.say(format!("saved {name}"), false);
+            Ok(Msg::Picked(path)) => self.load(ctx, Input::Path(path)),
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Msg::SaveTo(path, what)) => {
+                let shown = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                self.start(ctx, format!("saving {shown}"), move |tick| async move {
+                    let bytes = encode::encode(&tick, &what.0, what.1.clone(), what.2).await?;
+                    std::fs::write(&path, bytes).map_err(|e| Fail::because(format!("could not save: {e}")))?;
+                    Ok(Msg::Saved(shown, whole(what)))
+                });
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Msg::Saved(name, t)) => self.saved(name, t),
             #[cfg(target_arch = "wasm32")]
-            Ok(Msg::Download(name, mime, bytes)) => match platform::download(&name, mime, &bytes) {
-                Ok(()) => {
-                    if let Some(d) = &mut self.doc {
-                        d.mark_saved();
-                    }
-                    self.say(format!("saved {name}"), false);
-                }
+            Ok(Msg::Download(name, what, bytes)) => match platform::download(&name, what.2.mime(), &bytes) {
+                Ok(()) => self.saved(name, whole(what)),
                 Err(e) => self.say(e, true),
             },
         }
+    }
+
+    fn saved(&mut self, name: String, t: Option<Track>) {
+        if let (Some(d), Some(t)) = (&mut self.doc, t) {
+            d.mark_saved(t);
+        }
+        self.say(format!("saved {name}"), false);
     }
 
     fn show_doc(&mut self, ctx: &egui::Context, name: String, t: Track) {
@@ -396,6 +433,9 @@ impl App {
 
     pub fn act(&mut self, ctx: &egui::Context, a: Act) {
         match a {
+            #[cfg(not(target_arch = "wasm32"))]
+            Act::Open => return self.dialog.0 = Some(Dialog::Open),
+            #[cfg(target_arch = "wasm32")]
             Act::Open => return platform::pick(ctx, self.picks.0.clone()),
             Act::Help => return self.help = !self.help,
             Act::Theme => {
@@ -583,29 +623,24 @@ impl App {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     fn save(&mut self, ctx: &egui::Context) {
         let Some(d) = &self.doc else { return };
         let x = &self.export;
         let format = self.format();
-        let (t, r) = (d.track.clone(), if x.only_sel { d.target() } else { 0..d.track.len() });
+        let what = (d.track.clone(), if x.only_sel { d.target() } else { 0..d.track.len() }, format);
         let name = if x.name.trim().is_empty() { "sound".into() } else { x.name.trim().replace(['/', '\\', ':'], "-") };
         self.export.open = false;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let Some(path) = platform::ask_where(&name, format.ending()) else { return };
-            let shown = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            self.start(ctx, format!("saving {shown}"), move |tick| async move {
-                let bytes = encode::encode(&tick, &t, r, format).await?;
-                std::fs::write(&path, bytes).map_err(|e| Fail::because(format!("could not save: {e}")))?;
-                Ok(Msg::Saved(shown))
-            });
+            self.dialog.0 = Some(Dialog::Save(name, what));
         }
         #[cfg(target_arch = "wasm32")]
         {
             let shown = format!("{name}.{}", format.ending());
             self.start(ctx, format!("saving {shown}"), move |tick| async move {
-                let bytes = encode::encode(&tick, &t, r, format).await?;
-                Ok(Msg::Download(shown, format.mime(), bytes))
+                let bytes = encode::encode(&tick, &what.0, what.1.clone(), format).await?;
+                Ok(Msg::Download(shown, what, bytes))
             });
         }
     }
@@ -799,7 +834,7 @@ impl App {
             let size = if size < 1e6 { format!("{:.0} kb", size / 1e3) } else { format!("{:.1} mb", size / 1e6) };
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                go = w::button(ui, &t, icons::DOWNLOAD_SIMPLE, "save", true).clicked();
+                go = w::button(ui, &t, icons::DOWNLOAD_SIMPLE, "save", true).clicked() || enter(ui);
                 ui.label(RichText::new(format!("about {size}")).size(12.5).color(t.faint));
             });
         });
@@ -1298,7 +1333,8 @@ impl App {
         let wide = r.width().min(720.0) - 40.0;
         self.poster(ui, Rect::from_center_size(pos2(c.x, c.y + 3.0 - tall / 2.0), vec2(wide, tall)));
         let p = ui.painter();
-        p.text(pos2(c.x, c.y + 50.0), Align2::CENTER_CENTER, "drop a sound here", egui::FontId::new(26.0, theme::bold()), t.text);
+        let title = if platform::can_drop() { "drop a sound here" } else { "open a sound" };
+        p.text(pos2(c.x, c.y + 50.0), Align2::CENTER_CENTER, title, egui::FontId::new(26.0, theme::bold()), t.text);
         p.text(pos2(c.x, c.y + 80.0), Align2::CENTER_CENTER, "or a video, to work on its sound", font(14.0), t.soft);
         let busy = self.busy();
         let row = Rect::from_center_size(pos2(c.x, c.y + 126.0), vec2(300.0, 36.0));
@@ -1499,7 +1535,7 @@ impl App {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 for (i, (label, strong)) in answers.iter().enumerate() {
-                    if w::button(ui, &t, "", label, *strong).clicked() {
+                    if w::button(ui, &t, "", label, *strong).clicked() || *strong && enter(ui) {
                         pick = Some(i);
                     }
                 }
@@ -1533,8 +1569,22 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    fn ui(&mut self, ui: &mut Ui, window: &mut eframe::Frame) {
         self.show(ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(d) = self.dialog.0.take() {
+            self.dialog.1 = Some(match d {
+                Dialog::Open => {
+                    let answer = platform::pick(window);
+                    Job::start(ui.ctx(), "", |_| async { Ok(Msg::Picked(answer.await.ok_or(Fail::Stopped)?.into())) })
+                }
+                Dialog::Save(name, what) => {
+                    let answer = platform::ask_where(window, &name, what.2.ending());
+                    Job::start(ui.ctx(), "", |_| async { Ok(Msg::SaveTo(answer.await.ok_or(Fail::Stopped)?.into(), what)) })
+                }
+            });
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1567,12 +1617,17 @@ fn panel(t: &Theme, r: &egui::Response, open: &mut bool, side: RectAlign, width:
         });
 }
 
+/// enter does the main thing, unless the tab key went to another one
+fn enter(ui: &Ui) -> bool {
+    ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(Key::Enter))
+}
+
 /// `true` means only listen to it
 fn apply_row(ui: &mut Ui, t: &Theme, everything: bool, listen: bool) -> Option<bool> {
     let mut hit = None;
     ui.add_space(2.0);
     ui.horizontal(|ui| {
-        if w::button(ui, t, "", if everything { "apply to all" } else { "apply" }, true).clicked() {
+        if w::button(ui, t, "", if everything { "apply to all" } else { "apply" }, true).clicked() || enter(ui) {
             hit = Some(false);
         }
         if listen && w::button(ui, t, icons::HEADPHONES, "listen", false).clicked() {
