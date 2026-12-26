@@ -1,5 +1,5 @@
 name: try
-# starts the window on linux and takes pictures of it, builds the arch package,
+# starts the window on linux and windows and takes pictures of it, builds the arch package,
 # and uses the site in chrome, firefox and safari's engine
 on: workflow_dispatch
 
@@ -48,6 +48,41 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: pictures
+          path: pictures
+
+  windows:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MESA: mesa3d-26.3.3-release-msvc.7z
+      HASH: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      # this machine has no graphics card. first see what the app says about that, then lend it one made of software
+      - run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          mkdir pictures
+          function look($name) {
+            $app = Start-Process target/release/snick.exe assets/moon.opus -PassThru
+            sleep 8
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $p = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($p).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $p.Save("$pwd/pictures/$name.png")
+            Stop-Process $app -ErrorAction Continue
+          }
+          look windows-without
+          gh release download 26.3.3 -R pal1000/mesa-dist-win -p $env:MESA
+          if ((Get-FileHash $env:MESA).Hash -ne $env:HASH) { throw "not the file it should be" }
+          7z x $env:MESA -omesa -y | Out-Null
+          cp mesa/x64/*.dll target/release
+          look windows
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows
           path: pictures
 
   arch:

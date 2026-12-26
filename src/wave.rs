@@ -2,7 +2,7 @@
 
 use crate::{theme::Theme, track::Track, widgets::font};
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, pos2, vec2};
-use std::{collections::HashMap, hash::Hash, ops::Range, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 /// empty space kept at both ends, so the first and last moments are easy to grab
 const PAD: f64 = 14.0;
@@ -328,11 +328,6 @@ fn mel(hz: f32) -> f32 {
 
 fn unmel(m: f32) -> f32 {
     (m.exp() - 1.0) * 700.0
-}
-
-/// hash key for a range, which has no order of its own
-pub fn key(r: &Option<Range<usize>>) -> impl Hash {
-    r.as_ref().map(|r| (r.start, r.end))
 }
 
 #[cfg(test)]

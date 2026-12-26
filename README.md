@@ -11,7 +11,7 @@ it's for when audacity is too much and the websites are full of ads. open a file
 | | |
 | --- | --- |
 | mac | [snick-mac.zip](https://github.com/Cole-Godfrey/snick/releases/latest/download/snick-mac.zip). it isn't signed, so the first time you have to allow it in system settings, under privacy & security |
-| windows | [snick-windows-x86_64.zip](https://github.com/Cole-Godfrey/snick/releases/latest/download/snick-windows-x86_64.zip) |
+| windows | [snick-windows-x86_64.zip](https://github.com/Cole-Godfrey/snick/releases/latest/download/snick-windows-x86_64.zip). it isn't signed either, so windows may warn you the first time |
 | linux | [x86_64](https://github.com/Cole-Godfrey/snick/releases/latest/download/snick-linux-x86_64.tar.gz) or [arm](https://github.com/Cole-Godfrey/snick/releases/latest/download/snick-linux-aarch64.tar.gz) |
 | arch | download the [pkgbuild](package/PKGBUILD) and run `makepkg -si` next to it |
 | rust | `cargo install --git https://github.com/Cole-Godfrey/snick`. on debian and ubuntu it needs `libasound2-dev` |

@@ -10,10 +10,16 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // smooth edges need a real graphics card, but everything else works without one
-    match start(4, arg.clone()) {
+    let end = match start(4, arg.clone()) {
         Err(eframe::Error::NoGlutinConfigs(..)) => start(0, arg),
         r => r,
+    };
+    if let Err(e) = &end {
+        // most people never see what is printed
+        let text = format!("snick could not open its window. {e}");
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("snick").set_description(text).show();
     }
+    end
 }
 
 #[cfg(not(target_arch = "wasm32"))]
