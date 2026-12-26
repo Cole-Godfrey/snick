@@ -62,6 +62,8 @@ if ($name -eq "windows") {
   $shell.AppActivate($app.Id)
   ctrl O
   await "Open"
+  # to the field for the file name
+  press "%n"
   spell "C:\try\saved.opus"
   look 7-open-dialog
   press "{ENTER}"

@@ -23,6 +23,8 @@ jobs:
       - run: xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- tests/real/linux.sh x11 target/release/snick
       - if: always()
         run: dbus-run-session -- tests/real/linux.sh wayland target/release/snick
+      - if: always()
+        run: dbus-run-session -- tests/real/alone.sh
       - name: a desktop that leaves the title bar to the app
         if: always()
         run: |
