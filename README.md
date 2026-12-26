@@ -68,7 +68,7 @@ an hour of talking takes about a minute on my mac, or three in the browser. in a
 
 whisper likes to leave out ums. for english, snick makes it believe that the text before was full of them, and then it writes most of them down too. in that podcast it found 267, and cutting them out made it 1 minute and 45 seconds shorter.
 
-whisper only knows roughly when a word was said, which isn't enough to cut there. so snick has a small part of its own that finds where words begin and end. in a test with 540 recordings of people reading it was off by 18 thousandths of a second on average.
+whisper only knows roughly when a word was said, which isn't enough to cut there. so snick has a small part of its own that finds where words begin and end. in a test with 559 recordings it didn't learn from it was off by 17 thousandths of a second on average.
 
 ## cutting videos
 
