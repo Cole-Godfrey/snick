@@ -1,8 +1,8 @@
 # Maintainer: Cole Godfrey <https://github.com/Cole-Godfrey>
 pkgname=snick-bin
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="a small audio editor"
+pkgdesc="a small audio editor that also cuts videos"
 arch=(x86_64 aarch64)
 url="https://github.com/Cole-Godfrey/snick"
 license=(MIT)
@@ -13,8 +13,8 @@ conflicts=(snick)
 options=(!strip)
 source_x86_64=("snick-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/snick-linux-x86_64.tar.gz")
 source_aarch64=("snick-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/snick-linux-aarch64.tar.gz")
-sha256sums_x86_64=(281bd4856bd40d4a5a336227b3db4a55ba16efde41239c831bb024de35ca13a2)
-sha256sums_aarch64=(af2c87048ebacdf04412df414f281ab69071416b986ac185722bc48ff1bcde99)
+sha256sums_x86_64=(776408ba8bd89cc94de5f43950ae62c4c78812dae025d8a6984b1b27952a37c9)
+sha256sums_aarch64=(1716558d87e7835708f7e73751ced75f0d3990fb6475cc5631a32f067983dc76)
 
 package() {
   cd snick

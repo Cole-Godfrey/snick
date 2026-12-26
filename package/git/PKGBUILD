@@ -1,8 +1,8 @@
 # Maintainer: Cole Godfrey <https://github.com/Cole-Godfrey>
 pkgname=snick-git
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="a small audio editor"
+pkgdesc="a small audio editor that also cuts videos"
 arch=(x86_64 aarch64)
 url="https://github.com/Cole-Godfrey/snick"
 license=(MIT)
