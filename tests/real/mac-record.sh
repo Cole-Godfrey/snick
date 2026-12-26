@@ -8,9 +8,10 @@ look() { screencapture -x "pictures/mac-record-$1.png"; }
 press() { osascript -e "tell application \"System Events\" to $1"; sleep 2; }
 
 brew install --quiet --cask blackhole-2ch
+brew install --quiet switchaudio-osx
 sudo killall coreaudiod
 sleep 5
-system_profiler SPAudioDataType
+for t in input output system; do SwitchAudioSource -t $t -s "BlackHole 2ch"; done
 
 app=/tmp/record/snick.app
 mkdir -p $app/Contents/MacOS $app/Contents/Resources
@@ -34,8 +35,6 @@ osascript -e 'tell application "System Events" to tell process "UserNotification
 sleep 3
 look 2-allowed
 osascript -e 'tell application "snick" to activate' || true
-# if the first try was over before it was allowed
-if [ "${AGAIN:-}" ]; then press 'keystroke "r"'; fi
 afplay /tmp/record/tone.wav & tone=$!
 sleep 5
 look 3-recording
