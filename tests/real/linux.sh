@@ -13,9 +13,8 @@ if [ "$on" = wayland ]; then
   sleep 3
   WAYLAND_DISPLAY=$(basename "$(ls "$XDG_RUNTIME_DIR"/wayland-? | head -1)")
   export WAYLAND_DISPLAY XDG_CURRENT_DESKTOP=sway
-  # this keyboard comes and goes with every key, and the windows need some time to notice both
+  # the window needs a moment to get to know a new keyboard
   press() { [ "$1" = ctrl ] && wtype -s 400 -M ctrl -k "$2" -m ctrl -s 1500 || wtype -s 400 -k "$1" -s 1500; }
-  write() { wtype -s 400 -d 30 "$1" -s 1000; }
   look() { grim "pictures/$on-$1.png"; }
 else
   openbox 2> /dev/null &
@@ -62,20 +61,24 @@ press ctrl s
 press Return
 sleep 2
 look 5-save-dialog
-# only the name without its ending is selected
-write /tmp/try/saved
-press Return
-look 6-saved
-file /tmp/try/saved.mp3
 
-press ctrl o
-sleep 1
-# the slash opens a field for the rest
-write /
-write tmp/try/voice.wav
-look 7-open-dialog
-press Return
-look 8-opened
+# gtk's file dialog ignores the enter key of wtype, also without snick
+if [ "$on" = x11 ]; then
+  # only the name without its ending is selected
+  write /tmp/try/saved
+  press Return
+  look 6-saved
+  file /tmp/try/saved.mp3 | grep MPEG
+
+  press ctrl o
+  sleep 1
+  # the slash opens a field for the rest
+  write /
+  write tmp/try/voice.wav
+  look 7-open-dialog
+  press Return
+  look 8-opened
+fi
 kill $app
 echo "it ran until the end"
 kill $(jobs -p) 2> /dev/null || true
