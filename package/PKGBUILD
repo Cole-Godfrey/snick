@@ -1,5 +1,5 @@
 # Maintainer: Cole Godfrey <https://github.com/Cole-Godfrey>
-pkgname=snick-git
+pkgname=snick-bin
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="a small audio editor"
@@ -8,28 +8,18 @@ url="https://github.com/Cole-Godfrey/snick"
 license=(MIT)
 depends=(alsa-lib gcc-libs glibc libglvnd libxkbcommon libxkbcommon-x11 wayland)
 optdepends=("xdg-desktop-portal: file dialogs")
-makedepends=(cargo git python)
 provides=(snick)
 conflicts=(snick)
-options=(!lto)
-source=("git+$url.git")
-sha256sums=(SKIP)
-
-pkgver() {
-  cd snick
-  printf "%s.r%s.%s" "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
-}
-
-build() {
-  cd snick
-  python package/licenses.py "$CARCH-unknown-linux-gnu" > licenses.txt
-  cargo build --release --locked
-}
+options=(!strip)
+source_x86_64=("snick-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/snick-linux-x86_64.tar.gz")
+source_aarch64=("snick-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/snick-linux-aarch64.tar.gz")
+sha256sums_x86_64=(281bd4856bd40d4a5a336227b3db4a55ba16efde41239c831bb024de35ca13a2)
+sha256sums_aarch64=(af2c87048ebacdf04412df414f281ab69071416b986ac185722bc48ff1bcde99)
 
 package() {
   cd snick
-  install -Dm755 target/release/snick "$pkgdir/usr/bin/snick"
-  install -Dm644 package/snick.desktop "$pkgdir/usr/share/applications/snick.desktop"
-  install -Dm644 assets/icon.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/snick.png"
+  install -Dm755 snick -t "$pkgdir/usr/bin"
+  install -Dm644 snick.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 snick.png -t "$pkgdir/usr/share/icons/hicolor/256x256/apps"
   install -Dm644 LICENSE licenses.txt -t "$pkgdir/usr/share/licenses/$pkgname"
 }

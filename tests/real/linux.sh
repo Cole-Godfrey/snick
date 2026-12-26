@@ -13,21 +13,19 @@ if [ "$on" = wayland ]; then
   sleep 3
   WAYLAND_DISPLAY=$(basename "$(ls "$XDG_RUNTIME_DIR"/wayland-? | head -1)")
   export WAYLAND_DISPLAY XDG_CURRENT_DESKTOP=sway
+  SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
+  export SWAYSOCK
   # the window needs a moment to get to know a new keyboard
-  press() {
-    case $1 in
-      ctrl) wtype -s 400 -M ctrl -s 50 -k "$2" -s 50 -m ctrl -s 100 ;;
-      Return) printf '\n' | wtype -s 400 - ;;
-      *) wtype -s 400 -k "$1" -s 100 ;;
-    esac
-    sleep 2
-  }
+  press() { [ "$1" = ctrl ] && wtype -s 400 -M ctrl -k "$2" -m ctrl -s 100 || wtype -s 400 -k "$1" -s 100; sleep 2; }
+  # the button at the top right of a file dialog, which does not listen to this keyboard's enter key
+  confirm() { swaymsg "seat - cursor set 1138 22, seat - cursor press button1, seat - cursor release button1"; sleep 2; }
   write() { wtype -s 400 -d 30 "$1"; sleep 1; }
   look() { grim "pictures/$on-$1.png"; }
 else
   openbox 2> /dev/null &
   export XDG_CURRENT_DESKTOP=openbox
   press() { xdotool key "$(echo "$*" | tr ' ' +)"; sleep 2; }
+  confirm() { press Return; }
   write() { xdotool type --delay 30 "$1"; sleep 1; }
   look() { import -window root "pictures/$on-$1.png"; }
 fi
@@ -69,9 +67,9 @@ press ctrl s
 press Return
 sleep 2
 look 5-save-dialog
-press ctrl a
-write /tmp/try/saved.mp3
-press Return
+# only the name without its ending is selected
+write /tmp/try/saved
+confirm
 look 6-saved
 file /tmp/try/saved.mp3
 
@@ -81,7 +79,7 @@ sleep 1
 write /
 write tmp/try/voice.wav
 look 7-open-dialog
-press Return
+confirm
 look 8-opened
 kill $app
 echo "it ran until the end"

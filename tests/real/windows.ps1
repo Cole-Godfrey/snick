@@ -15,6 +15,13 @@ function press($keys) {
   sleep 2
 }
 
+# slow enough for the suggestions that windows makes while someone types
+function write($text) {
+  foreach ($c in $text.ToCharArray()) {
+    [System.Windows.Forms.SendKeys]::SendWait($c)
+    sleep -Milliseconds 80
+  }
+}
 function await($title) {
   foreach ($i in 1..20) {
     sleep 1
@@ -39,14 +46,14 @@ if ($name -eq "windows") {
   await "Save As"
   look 5-save-dialog
   press "^a"
-  press "C:\try\saved.opus{ENTER}"
+  write "C:\try\saved.opus"
+  press "{ENTER}"
   look 6-saved
   ls C:\try
   $shell.AppActivate($app.Id)
   press "^o"
   await "Open"
-  press "C:\try{ENTER}"
-  press "saved.opus"
+  write "C:\try\saved.opus"
   look 7-open-dialog
   press "{ENTER}"
   look 8-opened

@@ -1,0 +1,35 @@
+# Maintainer: Cole Godfrey <https://github.com/Cole-Godfrey>
+pkgname=snick-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="a small audio editor"
+arch=(x86_64 aarch64)
+url="https://github.com/Cole-Godfrey/snick"
+license=(MIT)
+depends=(alsa-lib gcc-libs glibc libglvnd libxkbcommon libxkbcommon-x11 wayland)
+optdepends=("xdg-desktop-portal: file dialogs")
+makedepends=(cargo git python)
+provides=(snick)
+conflicts=(snick)
+options=(!lto)
+source=("git+$url.git")
+sha256sums=(SKIP)
+
+pkgver() {
+  cd snick
+  printf "%s.r%s.%s" "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  cd snick
+  python package/licenses.py "$CARCH-unknown-linux-gnu" > licenses.txt
+  cargo build --release --locked
+}
+
+package() {
+  cd snick
+  install -Dm755 target/release/snick "$pkgdir/usr/bin/snick"
+  install -Dm644 package/snick.desktop "$pkgdir/usr/share/applications/snick.desktop"
+  install -Dm644 assets/icon.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/snick.png"
+  install -Dm644 LICENSE licenses.txt -t "$pkgdir/usr/share/licenses/$pkgname"
+}

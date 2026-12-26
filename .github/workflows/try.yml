@@ -106,9 +106,13 @@ jobs:
           pacman -Syu --noconfirm git
           useradd -m me
           echo 'me ALL=(ALL) NOPASSWD: ALL' >> /etc/sudoers
-          su me -c 'cd && curl -sSfO https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/package/PKGBUILD && makepkg -si --noconfirm'
+          raw=https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/package
+          su me -c "cd && curl -sSfO $raw/PKGBUILD && makepkg -si --noconfirm"
           snick --version
-          pacman -Ql snick-git
+          pacman -Ql snick-bin
+          pacman -R --noconfirm snick-bin
+          su me -c "mkdir ~/git && cd ~/git && curl -sSfO $raw/git/PKGBUILD && makepkg -si --noconfirm"
+          snick --version
 
   browsers:
     strategy:
