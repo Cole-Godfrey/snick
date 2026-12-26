@@ -17,8 +17,8 @@ if [ "$on" = wayland ]; then
   export SWAYSOCK
   # the window needs a moment to get to know a new keyboard
   press() { [ "$1" = ctrl ] && wtype -s 400 -M ctrl -k "$2" -m ctrl -s 100 || wtype -s 400 -k "$1" -s 100; sleep 2; }
-  # the button at the top right of a file dialog, which does not listen to this keyboard's enter key
-  confirm() { swaymsg "seat - cursor set 1138 22, seat - cursor press button1, seat - cursor release button1"; sleep 2; }
+  # file dialogs do not listen to the enter key of this keyboard, so this clicks their button at the top right
+  confirm() { swaymsg "seat - cursor set 1138 22"; wlrctl pointer click left; sleep 2; }
   write() { wtype -s 400 -d 30 "$1"; sleep 1; }
   look() { grim "pictures/$on-$1.png"; }
 else

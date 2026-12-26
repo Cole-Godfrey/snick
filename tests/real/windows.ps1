@@ -10,8 +10,17 @@ function look($what) {
   [System.Drawing.Graphics]::FromImage($p).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
   $p.Save("$pwd\pictures\$name-$what.png")
 }
+Add-Type -Name Keys -Namespace Win -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, int extra);'
 function press($keys) {
   [System.Windows.Forms.SendKeys]::SendWait($keys)
+  sleep 2
+}
+function ctrl($letter) {
+  $key = [byte][char]$letter
+  foreach ($step in (17, 0), ($key, 0), ($key, 2), (17, 2)) {
+    [Win.Keys]::keybd_event($step[0], 0, $step[1], 0)
+    sleep -Milliseconds 100
+  }
   sleep 2
 }
 
@@ -40,18 +49,18 @@ if ($name -eq "windows") {
   look 2-play
   press "r"
   look 3-record
-  press "^s"
+  ctrl S
   look 4-save
   press "{ENTER}"
   await "Save As"
   look 5-save-dialog
-  press "^a"
+  ctrl A
   write "C:\try\saved.opus"
   press "{ENTER}"
   look 6-saved
   ls C:\try
   $shell.AppActivate($app.Id)
-  press "^o"
+  ctrl O
   await "Open"
   write "C:\try\saved.opus"
   look 7-open-dialog
