@@ -106,7 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: npm install --no-save playwright && npx playwright install --with-deps
-      - run: node tests/browsers.mjs https://cole-godfrey.github.io/snick/
+      - run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} node tests/browsers.mjs https://cole-godfrey.github.io/snick/
       - if: always()
         uses: actions/upload-artifact@v7
         with:

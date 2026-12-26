@@ -6,8 +6,8 @@ mkdirSync("pictures", { recursive: true });
 let failed = false;
 for (const kind of [chromium, firefox, webkit]) {
   const name = `${process.platform}-${kind.name()}`;
-  // firefox does not trust the graphics of a test machine
-  const browser = await kind.launch(kind === firefox ? { firefoxUserPrefs: { "webgl.force-enabled": true } } : {});
+  // without a screen firefox has no webgl on linux, so there it gets a pretend one
+  const browser = await kind.launch({ headless: name !== "linux-firefox" });
   const page = await browser.newPage({ viewport: { width: 1180, height: 720 }, acceptDownloads: true });
   page.on("pageerror", (e) => ((failed = true), console.log(name, "error:", e.message)));
   page.on("console", (m) => ["error", "warning"].includes(m.type()) && console.log(name, m.type(), m.text().slice(0, 300)));
