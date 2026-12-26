@@ -13,22 +13,24 @@ press 'keystroke " "'
 look 2-play
 press 'keystroke "r"'
 look 3-record
-press 'key code 53'
+press 'keystroke " "'
+look 4-recorded
+press 'keystroke return'
 press 'keystroke "s" using command down'
 press 'keystroke return'
-look 4-save-dialog
+look 5-save-dialog
 press 'keystroke "g" using {command down, shift down}'
 press 'keystroke "/tmp/try"'
 press 'keystroke return'
-look 5-save-there
+look 6-save-there
 press 'keystroke return'
-look 6-saved
+look 7-saved
 ls -la /tmp/try
 press 'keystroke "o" using command down'
 press 'keystroke "g" using {command down, shift down}'
-press 'keystroke "/tmp/try/one small step.opus"'
+press 'keystroke "/tmp/try/moon.opus"'
 press 'keystroke return'
-look 7-open-dialog
+look 8-open-dialog
 press 'keystroke return'
-look 8-opened
+look 9-opened
 kill $app

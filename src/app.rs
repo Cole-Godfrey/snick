@@ -316,7 +316,7 @@ impl App {
             self.job = None;
             self.finish(ctx, result);
         }
-        if self.job.is_some() || self.ask.is_some() {
+        if self.job.is_some() || self.ask.is_some() || self.rec.is_some() {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -432,6 +432,10 @@ impl App {
     }
 
     pub fn act(&mut self, ctx: &egui::Context, a: Act) {
+        // nobody can see the track while recording, so nothing may change it
+        if self.rec.is_some() && !matches!(a, Act::Record | Act::Play | Act::Help | Act::Theme | Act::Clear) {
+            return;
+        }
         match a {
             #[cfg(not(target_arch = "wasm32"))]
             Act::Open => return self.dialog.0 = Some(Dialog::Open),
@@ -603,7 +607,7 @@ impl App {
         self.stop();
         let Some(r) = self.rec.take() else {
             match Recorder::start() {
-                Ok(r) => self.rec = Some(r),
+                Ok(r) => (self.rec, self.tool, self.export.open) = (Some(r), None, false),
                 Err(e) => self.say(e, true),
             }
             return;
@@ -746,22 +750,23 @@ impl App {
     fn top(&mut self, ui: &mut Ui) {
         let (t, ctx) = (self.theme, ui.ctx().clone());
         let narrow = ui.available_width() < 560.0;
+        let ready = self.rec.is_none();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let (r, _) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::hover());
             logo(ui.painter(), r, &t);
             ui.add_space(4.0);
-            if !narrow || self.doc.is_none() {
+            if !narrow || self.doc.is_none() || !ready {
                 ui.label(RichText::new("snick").font(egui::FontId::new(17.0, theme::bold())));
             }
-            if let Some(d) = self.doc.as_ref().filter(|_| !narrow) {
+            if let Some(d) = self.doc.as_ref().filter(|_| !narrow && ready) {
                 ui.add_space(10.0);
                 let dot = if d.changed() { "  •" } else { "" };
                 ui.add(egui::Label::new(RichText::new(format!("{}{dot}", d.name)).size(13.5).color(t.soft)).truncate());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if self.doc.is_some() {
+                if self.doc.is_some() && ready {
                     let r = w::button(ui, &t, icons::DOWNLOAD_SIMPLE, "save", true);
                     if r.clicked() {
                         if self.export.open {
@@ -782,8 +787,8 @@ impl App {
                 one(ui, icons::QUESTION, "keys and gestures", "?", self.help, true, Act::Help);
                 let (sun, name) = if t.dark { (icons::SUN, "light colours") } else { (icons::MOON, "dark colours") };
                 one(ui, sun, name, "", false, true, Act::Theme);
-                one(ui, icons::FOLDER_OPEN, "open a file", &keys("O"), false, true, Act::Open);
-                if let Some(d) = &self.doc {
+                one(ui, icons::FOLDER_OPEN, "open a file", &keys("O"), false, ready, Act::Open);
+                if let Some(d) = self.doc.as_ref().filter(|_| ready) {
                     one(ui, icons::CHART_BAR, "show the spectrum", "S", self.spectrum, true, Act::Spectrum);
                     ui.add_space(8.0);
                     one(ui, icons::ARROW_U_UP_RIGHT, "redo", &keys("\u{21e7} Z"), false, d.can_redo(), Act::Redo);
@@ -1403,7 +1408,8 @@ impl App {
         let (t, ctx) = (self.theme, ui.ctx().clone());
         let Some(rec) = &self.rec else { return };
         if let Some(e) = rec.error() {
-            self.rec = None;
+            // keeps what there is
+            self.record();
             return self.say(e, true);
         }
         let r = ui.available_rect_before_wrap();

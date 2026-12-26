@@ -71,6 +71,6 @@ write /tmp/try/voice.wav
 look 7-open-dialog
 press Return
 look 8-opened
-kill -0 $app && kill $app
-echo "still running at the end"
-kill 0
+kill $app
+echo "it ran until the end"
+kill $(jobs -p) 2> /dev/null || true
