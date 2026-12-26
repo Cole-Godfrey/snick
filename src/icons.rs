@@ -16,6 +16,7 @@ pub const DOWNLOAD_SIMPLE: &str = "\u{e20c}";
 pub const FAST_FORWARD: &str = "\u{e6a6}";
 pub const FOLDER_OPEN: &str = "\u{e256}";
 pub const GAUGE: &str = "\u{e628}";
+pub const GITHUB_LOGO: &str = "\u{e576}";
 pub const HEADPHONES: &str = "\u{e2a6}";
 pub const MAGNIFYING_GLASS_MINUS: &str = "\u{e30e}";
 pub const MAGNIFYING_GLASS_PLUS: &str = "\u{e310}";

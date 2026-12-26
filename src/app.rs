@@ -1001,6 +1001,12 @@ impl App {
                     self.export_panel(&ctx, &r);
                     ui.add_space(6.0);
                 }
+                if cfg!(target_arch = "wasm32") && (!narrow || self.doc.is_none()) {
+                    let name = "the code, on github";
+                    if hint(w::icon(ui, &t, icons::GITHUB_LOGO, false, true, name), &t, name, "").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(HOME));
+                    }
+                }
                 let mut hit = None;
                 let mut one = |ui: &mut Ui, glyph: &str, name: &str, key: &str, on: bool, enabled: bool, a: Act| {
                     if hint(w::icon(ui, &t, glyph, on, enabled, name), &t, name, key).clicked() {
@@ -1732,7 +1738,7 @@ impl App {
         let p = ui.painter();
         let title = if platform::can_drop() { "drop a sound here" } else { "open a sound" };
         p.text(pos2(c.x, c.y + 50.0), Align2::CENTER_CENTER, title, egui::FontId::new(26.0, theme::bold()), t.text);
-        p.text(pos2(c.x, c.y + 80.0), Align2::CENTER_CENTER, "or a video. cut its sound and the picture follows", font(14.0), t.soft);
+        p.text(pos2(c.x, c.y + 80.0), Align2::CENTER_CENTER, "or a video, and cut it by deleting words", font(14.0), t.soft);
         let busy = self.busy();
         let row = Rect::from_center_size(pos2(c.x, c.y + 126.0), vec2(300.0, 36.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
@@ -1766,9 +1772,8 @@ impl App {
             let row = Rect::from_center_size(pos2(c.x, r.bottom() - 26.0), vec2(r.width(), 20.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
                     let text = match r.width() > 460.0 {
-                        true => "runs in this tab, nothing is uploaded. there is also a desktop version.",
+                        true => "runs in this tab, nothing is uploaded. the desktop version is on github.",
                         false => "runs in this tab, nothing is uploaded.",
                     };
                     ui.hyperlink_to(RichText::new(text).size(12.5).color(t.faint), HOME);
@@ -2124,6 +2129,9 @@ fn help(ui: &mut Ui, t: &Theme) {
             });
         }
     });
+    ui.add_space(12.0);
+    let text = format!("{}  version {}, the code is on github", icons::GITHUB_LOGO, env!("CARGO_PKG_VERSION"));
+    ui.hyperlink_to(RichText::new(text).size(12.5).color(t.soft), HOME);
 }
 
 /// a few bars of a waveform with a clean cut through them
