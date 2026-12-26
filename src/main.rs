@@ -37,9 +37,10 @@ fn main() -> eframe::Result {
 #[cfg(target_arch = "wasm32")]
 fn main() {
     use wasm_bindgen::JsCast;
+    // eframe already writes the details to the console
+    std::panic::set_hook(Box::new(|_| page(Some("something broke, sorry. reload the page to start again."))));
     wasm_bindgen_futures::spawn_local(async {
-        let doc = web_sys::window().unwrap().document().unwrap();
-        let canvas = doc.get_element_by_id("snick").unwrap().unchecked_into();
+        let canvas = web_sys::window().unwrap().document().unwrap().get_element_by_id("snick").unwrap().unchecked_into();
         let started = eframe::WebRunner::new()
             .start(
                 canvas,
@@ -51,11 +52,21 @@ fn main() {
                 }),
             )
             .await;
-        if let Some(e) = doc.get_element_by_id("loading") {
-            match started {
-                Ok(()) => e.remove(),
-                Err(_) => e.set_text_content(Some("this browser cannot show the app. it needs webgl 2.")),
-            }
-        }
+        page(started.err().map(|_| "this browser cannot show the app, because webgl is off. the desktop version works without it."));
     });
+}
+
+/// writes over the whole page, or clears it
+#[cfg(target_arch = "wasm32")]
+fn page(text: Option<&str>) {
+    let doc = web_sys::window().unwrap().document().unwrap();
+    let old = doc.get_element_by_id("loading");
+    let Some(text) = text else { return old.into_iter().for_each(|e| e.remove()) };
+    let e = old.unwrap_or_else(|| {
+        let e = doc.create_element("div").unwrap();
+        e.set_id("loading");
+        let _ = doc.body().unwrap().append_child(&e);
+        e
+    });
+    e.set_text_content(Some(text));
 }

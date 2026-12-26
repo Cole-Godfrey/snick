@@ -24,7 +24,10 @@ for (const kind of [chromium, firefox, webkit]) {
     await page.keyboard.press("Space");
     await page.mouse.move(300, 300);
     await page.mouse.down();
-    await page.mouse.move(420, 310, { steps: 12 });
+    for (let x = 300; x <= 420; x += 10) {
+      await page.mouse.move(x, 310);
+      await page.waitForTimeout(20);
+    }
     await page.mouse.up();
     await page.keyboard.press("k");
     await page.waitForTimeout(800);

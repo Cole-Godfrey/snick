@@ -11,7 +11,12 @@ impl Test {
         let h = Harness::builder().with_size(vec2(1180.0, 720.0)).with_step_dt(1.0 / 60.0).build_ui_state(
             |ui, app: &mut Option<App>| {
                 let ctx = ui.ctx().clone();
-                app.get_or_insert_with(|| App::new(&ctx)).show(ui);
+                let new = || {
+                    // the way it is in a real window
+                    ctx.set_theme(egui::ThemePreference::System);
+                    App::new(&ctx)
+                };
+                app.get_or_insert_with(new).show(ui);
             },
             None,
         );
@@ -179,5 +184,20 @@ fn fits_a_small_window() {
         assert!(t.selected() > 0.0, "{size}");
         t.click("save");
         t.key(Modifiers::NONE, Key::Escape);
+    }
+}
+
+/// the colours are ours, whatever the computer is set to
+#[test]
+fn a_light_desktop_does_not_mix_with_dark_colours() {
+    let mut t = Test::new();
+    for system in [egui::Theme::Light, egui::Theme::Dark] {
+        for _ in 0..3 {
+            t.0.input_mut().system_theme = Some(system);
+            t.0.step();
+        }
+        let want = t.app().theme;
+        let v = t.0.ctx.global_style().visuals.clone();
+        assert_eq!((v.dark_mode, v.override_text_color, v.window_fill), (want.dark, Some(want.text), want.panel), "{system:?}");
     }
 }

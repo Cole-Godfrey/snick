@@ -115,7 +115,9 @@ impl Theme {
             w.corner_radius = CornerRadius::same(7);
             w.expansion = 0.0;
         }
-        ctx.set_visuals(v);
+        let side = if self.dark { egui::Theme::Dark } else { egui::Theme::Light };
+        ctx.set_theme(side);
+        ctx.set_visuals_of(side, v);
         let bar = if self.dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light };
         ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(bar));
     }

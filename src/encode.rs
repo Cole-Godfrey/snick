@@ -31,7 +31,8 @@ impl Format {
             Format::Mp3 { .. } => "audio/mpeg",
             Format::Wav { .. } => "audio/wav",
             Format::Flac { .. } => "audio/flac",
-            Format::Opus { .. } => "audio/ogg",
+            // firefox would call it .ogg if it knew
+            Format::Opus { .. } => "application/octet-stream",
         }
     }
 
