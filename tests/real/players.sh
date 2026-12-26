@@ -7,8 +7,8 @@ mkdir -p pictures
 here=$PWD
 cd "$(mktemp -d)"
 
-# the left half counts to 16, the right half counts how often it did
-bars="geq=lum='if(lt(X,160),16+mod(N,16)*14,16+floor(N/16)*10)':cb=128:cr=128"
+# nine stripes, black or white, are the number of the frame
+bars="geq=lum='if(mod(floor(N/pow(2,floor(X*9/W))),2),235,16)':cb=128:cr=128"
 ffmpeg -v error -f lavfi -i "color=black:s=320x180:r=30:d=10,format=yuv420p,$bars" -f lavfi -i sine=440:r=48000:d=10 \
   -c:v libx264 -g 60 -sc_threshold 0 -bf 2 -crf 12 -c:a aac whole.mp4
 "$here/$snick" whole.mp4 -o cut.mp4 --keep 1-2 --keep 3.5-5.25 --keep 8-9
@@ -21,16 +21,16 @@ raw = ['ffmpeg', '-v', 'error', '-i', sys.argv[2], '-f', 'rawvideo', '-pix_fmt',
 data, seen = subprocess.run(raw, capture_output=True).stdout, []
 for at in range(0, len(data), 320 * 180):
     row = data[at + 60 * 320:at + 61 * 320]
-    left, right = (sum(row[x:x + 80]) / 80 * 219 / 255 for x in (40, 200))
-    n = round(right / 10) * 16 + round(left / 14)
+    n = sum((row[int((k + 0.5) * 320 / 9)] > 128) << k for k in range(9))
     if n and n < 300 and (not seen or seen[-1] != n):
         seen.append(n)
 want = [*range(30, 60), *range(105, 158), *range(240, 270)]
-# at a cut the picture may change one frame early
+# at a cut the picture may change one frame early. and while a player hurries through the hidden frames,
+# it may show one of them for a moment
 odd = [n for n in seen if not any(abs(n - w) <= 2 for w in want)]
 got = len(set(want) & set(seen))
 print(f'{sys.argv[1]:10} showed {got} of {len(want)} frames', f'and these too: {odd}' if odd else '')
-sys.exit(bool(odd) or got < len(want) * 0.8)
+sys.exit(len(odd) > 2 or got < len(want) * 0.8)
 PY
 
 failed=0
