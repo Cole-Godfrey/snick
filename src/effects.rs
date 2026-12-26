@@ -4,7 +4,7 @@ use crate::{
     audio::{BIN, BLOCK, Builder, Source},
     dsp::{self, Biquad},
     job::{Fail, Tick},
-    track::{Piece, Track},
+    track::{Piece, Scene, Track},
 };
 use std::{ops::Range, sync::Arc};
 
@@ -83,7 +83,7 @@ pub async fn apply(tick: &Tick, t: &Track, r: Range<usize>, e: Effect) -> Result
         return Ok(Done { track: t.remove_all(&cuts), changed: r.start..r.end - gone, note: None });
     }
     if e == Effect::Silence {
-        let quiet = Track::silence(t.rate, t.channels, r.len());
+        let quiet = Track::silence(t.rate, t.channels, r.len()).with_scenes(t.scenes(r.clone()));
         return Ok(Done { track: t.replace(r.clone(), &quiet), changed: r, note: None });
     }
     // a little more than asked for is worked on, so that the edges can be blended
@@ -197,7 +197,15 @@ pub async fn apply(tick: &Tick, t: &Track, r: Range<usize>, e: Effect) -> Result
     let (from, len) = ((lead as f64 * scale).round() as usize, (len as f64 * scale).round() as usize);
     let src = ready.unwrap_or_else(|| Arc::new(out.finish()));
     let len = len.min(src.len() - from.min(src.len()));
-    let new = Track::new(t.rate, t.channels, vec![Piece { src: Some(src), from, len }]);
+    // the picture goes along, faster or slower if the sound does
+    let (mut old, mut new) = (0, 0);
+    let scenes = t.scenes(r.clone()).into_iter().map(|(n, scene)| {
+        old += n;
+        let n = (old as f64 * scale).round() as usize - new;
+        new += n;
+        (n, scene.map(|s| Scene { step: s.step / scale, ..s }))
+    });
+    let new = Track::new(t.rate, t.channels, vec![Piece { src: Some(src), from, len, scene: None }]).with_scenes(scenes);
     Ok(Done { track: t.replace(r.clone(), &new), changed: r.start..r.start + new.len(), note })
 }
 

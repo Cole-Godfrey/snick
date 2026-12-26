@@ -170,16 +170,16 @@ fn played(src: Source, list: &[(Option<f64>, f64)]) -> Track {
         .map(|&(from, seconds)| match from {
             Some(from) => {
                 let from = n(from).min(len);
-                Piece { src: Some(src.clone()), from, len: n(seconds).min(len - from) }
+                Piece { src: Some(src.clone()), from, len: n(seconds).min(len - from), scene: None }
             }
-            None => Piece { src: None, from: 0, len: n(seconds.min(3600.0)) },
+            None => Piece { src: None, from: 0, len: n(seconds.min(3600.0)), scene: None },
         })
         .collect();
     while pieces.last().is_some_and(|p| p.src.is_none() || p.len == 0) {
         pieces.pop();
     }
     if pieces.is_empty() {
-        pieces.push(Piece { src: Some(src), from: 0, len });
+        pieces.push(Piece { src: Some(src), from: 0, len, scene: None });
     }
     Track::new(rate, channels, pieces)
 }

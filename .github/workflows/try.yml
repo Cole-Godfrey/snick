@@ -1,13 +1,19 @@
 name: try
 # uses the real window on linux, mac and windows and takes pictures of it, builds the
-# arch package, and uses the site in chrome, firefox and safari's engine
-on: workflow_dispatch
+# arch package, uses the site in chrome, firefox and safari's engine, and plays a cut video in other players
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: just this one
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
   linux:
+    if: inputs.only == '' || inputs.only == 'linux'
     runs-on: ubuntu-latest
     env:
       LIBGL_ALWAYS_SOFTWARE: 1
@@ -62,6 +68,7 @@ jobs:
           path: pictures
 
   windows:
+    if: inputs.only == '' || inputs.only == 'windows'
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -86,6 +93,7 @@ jobs:
           path: pictures
 
   mac:
+    if: inputs.only == '' || inputs.only == 'mac'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -99,6 +107,7 @@ jobs:
           path: pictures
 
   arch:
+    if: inputs.only == '' || inputs.only == 'arch'
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
@@ -115,6 +124,7 @@ jobs:
           snick --version
 
   browsers:
+    if: inputs.only == '' || inputs.only == 'browsers'
     strategy:
       fail-fast: false
       matrix:
@@ -128,4 +138,33 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: browsers-${{ matrix.os }}
+          path: pictures
+
+  players:
+    if: inputs.only == '' || inputs.only == 'players'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev xvfb ffmpeg mpv vlc gstreamer1.0-tools gstreamer1.0-x \
+            gstreamer1.0-plugins-good gstreamer1.0-libav
+      - if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - run: cargo build --release --locked
+      - run: ${{ runner.os == 'Linux' && 'xvfb-run -a -s "-screen 0 640x360x24"' || '' }} tests/real/players.sh target/release/snick ${{ runner.os == 'macOS' && 'only-cut' || '' }}
+      - if: always()
+        run: npm install --no-save playwright && npx playwright install --with-deps
+      - if: always()
+        run: node tests/real/players.mjs pictures/cut.mp4
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: players-${{ matrix.os }}
           path: pictures

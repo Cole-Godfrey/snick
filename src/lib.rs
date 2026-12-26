@@ -1,5 +1,8 @@
 pub mod app;
 pub mod audio;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cli;
+pub mod cut;
 pub mod decode;
 pub mod doc;
 pub mod dsp;

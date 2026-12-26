@@ -5,12 +5,41 @@
 use crate::audio::{Bin, Source, Sum};
 use std::{ops::Range, sync::Arc};
 
+/// the moment of a video that a sample belongs to, so that the picture can be cut like the sound
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scene {
+    /// which video
+    pub film: u32,
+    /// in seconds, and how much later the next sample is
+    pub at: f64,
+    pub step: f64,
+}
+
+impl Scene {
+    fn later(self, samples: usize) -> Scene {
+        Scene { at: self.at + samples as f64 * self.step, ..self }
+    }
+}
+
+/// whether `b` goes on where `a` is after some samples
+fn goes_on(a: Option<Scene>, samples: usize, b: Option<Scene>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let near = |x: f64, y: f64, by: f64| (x - y).abs() < a.step * by;
+            a.film == b.film && near(a.step, b.step, 1e-6) && near(a.later(samples).at, b.at, 0.5)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct Piece {
     /// nothing means silence
     pub src: Option<Arc<Source>>,
     pub from: usize,
     pub len: usize,
+    pub scene: Option<Scene>,
 }
 
 impl Piece {
@@ -19,11 +48,12 @@ impl Piece {
     }
 
     fn follows(&self, a: &Piece) -> bool {
-        match (&a.src, &self.src) {
+        let same = match (&a.src, &self.src) {
             (Some(x), Some(y)) => Arc::ptr_eq(x, y) && a.end() == self.from,
             (None, None) => true,
             _ => false,
-        }
+        };
+        same && goes_on(a.scene, a.len, self.scene)
     }
 
     /// a sample counted from the start of the piece. it may lie outside of the piece,
@@ -66,11 +96,11 @@ impl Track {
 
     pub fn from_source(src: Source) -> Self {
         let (rate, channels, len) = (src.rate, src.channels(), src.len());
-        Track::new(rate, channels, vec![Piece { src: Some(Arc::new(src)), from: 0, len }])
+        Track::new(rate, channels, vec![Piece { src: Some(Arc::new(src)), from: 0, len, scene: None }])
     }
 
     pub fn silence(rate: u32, channels: usize, len: usize) -> Self {
-        Track::new(rate, channels, vec![Piece { src: None, from: 0, len }])
+        Track::new(rate, channels, vec![Piece { src: None, from: 0, len, scene: None }])
     }
 
     pub fn len(&self) -> usize {
@@ -119,8 +149,38 @@ impl Track {
             }
             let a = r.start.max(at) - at;
             let b = r.end.min(at + p.len) - at;
-            out.push(Piece { src: p.src.clone(), from: p.from + a, len: b - a });
+            out.push(Piece { src: p.src.clone(), from: p.from + a, len: b - a, scene: p.scene.map(|s| s.later(a)) });
         }
+    }
+
+    /// which moments of a video a range belongs to: for how many samples, and from where
+    pub fn scenes(&self, r: Range<usize>) -> Vec<(usize, Option<Scene>)> {
+        let (mut pieces, mut out) = (vec![], Vec::<(usize, Option<Scene>)>::new());
+        self.cut_pieces(r, &mut pieces);
+        for p in pieces {
+            match out.last_mut() {
+                Some((n, scene)) if goes_on(*scene, *n, p.scene) => *n += p.len,
+                _ => out.push((p.len, p.scene)),
+            }
+        }
+        out
+    }
+
+    /// the same sound, belonging to other moments
+    pub fn with_scenes(&self, scenes: impl IntoIterator<Item = (usize, Option<Scene>)>) -> Track {
+        let (mut list, mut at) = (vec![], 0);
+        for (n, scene) in scenes {
+            let begin = list.len();
+            self.cut_pieces(at..at + n, &mut list);
+            let mut done = 0;
+            for p in &mut list[begin..] {
+                p.scene = scene.map(|s| s.later(done));
+                done += p.len;
+            }
+            at += n;
+        }
+        self.cut_pieces(at..self.len(), &mut list);
+        Track::new(self.rate, self.channels, list)
     }
 
     pub fn slice(&self, r: Range<usize>) -> Track {

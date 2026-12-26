@@ -4,11 +4,22 @@ use snick::app::App;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
-    let arg = std::env::args_os().nth(1);
-    if arg.as_ref().is_some_and(|a| a == "--version" || a == "-V") {
-        println!("snick {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        console();
     }
+    match snick::cli::run(&args) {
+        Some(Ok(text)) => {
+            println!("{text}");
+            return Ok(());
+        }
+        Some(Err(why)) => {
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
+        None => (),
+    }
+    let arg = args.into_iter().next();
     // smooth edges need a real graphics card, but everything else works without one
     let end = match start(4, arg.clone()) {
         Err(eframe::Error::NoGlutinConfigs(..)) => start(0, arg),
@@ -20,6 +31,19 @@ fn main() -> eframe::Result {
         rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("snick").set_description(text).show();
     }
     end
+}
+
+/// programs with a window have to ask windows for the terminal they were started from
+#[cfg(not(target_arch = "wasm32"))]
+fn console() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(process: u32) -> i32;
+        }
+        unsafe { AttachConsole(u32::MAX) };
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

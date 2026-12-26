@@ -388,9 +388,13 @@ fn a_low_window_works_too() {
 }
 
 #[test]
-fn a_video_can_be_saved_until_its_sound_gets_shorter() {
+fn a_video_is_cut_along_with_its_sound() {
+    let folder = std::env::temp_dir().join(format!("snick-cut-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("film.mp4");
+    std::fs::write(&path, include_bytes!("odd/film.mp4")).unwrap();
     let mut t = Test::new();
-    t.change(|app, ctx| app.load(ctx, Input::Bytes("film.mp4".into(), include_bytes!("odd/film.mp4")[..].into())));
+    t.change(|app, ctx| app.load(ctx, Input::Path(path.clone())));
     t.wait();
     t.key(Modifiers::COMMAND, Key::S);
     assert!(t.sees("the picture stays exactly as it is"));
@@ -399,12 +403,35 @@ fn a_video_can_be_saved_until_its_sound_gets_shorter() {
     t.key(Modifiers::NONE, Key::M);
     t.key(Modifiers::COMMAND, Key::S);
     assert!(t.sees("the picture stays exactly as it is"));
+    t.0.get_by_label_contains("only the selection").click();
+    t.wait();
+    assert!(t.sees("the picture is cut along with the sound"));
     t.key(Modifiers::NONE, Key::Escape);
     t.key(Modifiers::NONE, Key::Delete);
     t.key(Modifiers::COMMAND, Key::S);
-    assert!(t.sees("shorter now and no longer fits"));
+    assert!(t.sees("the picture is cut along with the sound"));
     t.click("m4a");
-    assert!(!t.sees("no longer fits"));
+    assert!(!t.sees("the picture"));
+    t.key(Modifiers::NONE, Key::Escape);
+
+    let save = |t: &mut Test, path: &std::path::Path| {
+        let (track, film) = (t.doc().track.clone(), t.doc().film.clone().unwrap());
+        let what = Wanted { part: 0..track.len(), track, to: To::Film(film) };
+        t.change(|app, ctx| app.write(ctx, path.into(), what));
+        t.wait();
+    };
+    save(&mut t, &path);
+    assert!(t.sees("pick another name"));
+    assert_eq!(std::fs::read(&path).unwrap(), include_bytes!("odd/film.mp4"));
+    save(&mut t, &folder.join("film cut.mp4"));
+    assert!(t.sees("saved film cut.mp4"));
+    let (len, seconds) = (t.doc().track.len(), t.doc().track.seconds());
+    t.change(|app, ctx| app.load(ctx, Input::Path(folder.join("film cut.mp4"))));
+    t.wait();
+    t.click("on its own");
+    assert_eq!(t.doc().track.len(), len);
+    assert!(seconds < 2.9);
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]

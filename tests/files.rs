@@ -169,6 +169,7 @@ fn new_sound_goes_back_into_a_video() {
         let input = Input::Path(path.clone());
         let (t, movie) = wait(decode::open(&Tick::quiet(), input.open().unwrap(), name)).unwrap();
         let film = Film::new(input, &movie.unwrap(), t.len()).unwrap();
+        let t = film.marked(&t);
         let quiet = wait(apply(&Tick::quiet(), &t, 0..t.len(), Effect::Volume { db: -6.0 })).unwrap().track;
         // the second time it is written over itself
         for _ in 0..2 {
@@ -178,6 +179,15 @@ fn new_sound_goes_back_into_a_video() {
             assert_eq!(back.len(), t.len(), "{name}");
             assert!(closeness(&quiet, &back) > 15.0, "{name}: {}", closeness(&quiet, &back));
         }
+        // and now without the second in the middle
+        let cut = quiet.remove(t.len() / 3..t.len() * 2 / 3);
+        let other = folder.join(format!("cut {name}"));
+        let bits = wait(film.with_sound(&Tick::quiet(), &cut)).unwrap();
+        write(&other, Some(film.input()), &bits).unwrap();
+        let back = open(std::fs::read(&other).unwrap(), name).unwrap();
+        assert_eq!(back.len(), cut.len(), "{name}");
+        assert!(closeness(&cut, &back) > 15.0, "{name}: {}", closeness(&cut, &back));
+        std::fs::remove_file(&other).unwrap();
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
         std::fs::write(&path, include_bytes!("odd/four.wav")).unwrap();
         assert!(wait(film.with_sound(&Tick::quiet(), &quiet)).is_err());

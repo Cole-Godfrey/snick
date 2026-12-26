@@ -1,13 +1,18 @@
 //! mp4 and mov files: which parts of their sound are really played, and new sound for their picture
 
 use crate::{
+    cut::{self, Cut, Part},
     encode::{Aac, aac},
     job::{Fail, Tick},
     platform::Input,
     tags::Tags,
-    track::Track,
+    track::{Scene, Track},
 };
-use std::{io::SeekFrom, ops::Range};
+use std::{
+    io::SeekFrom,
+    ops::Range,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use symphonia::core::io::MediaSource;
 
 /// everything in these files sits in atoms: a length, a name, and something inside, often more atoms
@@ -31,11 +36,11 @@ fn atoms(mut b: &[u8]) -> impl Iterator<Item = Atom<'_>> {
     })
 }
 
-fn find<'a>(b: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
+pub fn find<'a>(b: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
     path.iter().try_fold(b, |b, name| atoms(b).find(|a| a.name == **name).map(|a| a.body))
 }
 
-fn atom(name: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+pub fn atom(name: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
     let size = 8 + parts.iter().map(|p| p.len()).sum::<usize>();
     let mut o = Vec::with_capacity(size);
     o.extend_from_slice(&(size as u32).to_be_bytes());
@@ -44,7 +49,7 @@ fn atom(name: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
     o
 }
 
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+pub fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(*b.get(at..)?.first_chunk()?))
 }
 
@@ -53,7 +58,7 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 }
 
 /// numbers in a row
-fn be(all: &[u32]) -> Vec<u8> {
+pub fn be(all: &[u32]) -> Vec<u8> {
     all.iter().flat_map(|n| n.to_be_bytes()).collect()
 }
 
@@ -76,9 +81,12 @@ impl Bit {
 /// a video that is open, so that its sound can go back into it
 pub struct Film {
     input: Input,
+    /// the track that was opened, and what the samples of it know the video by
     sound: u32,
-    /// what its picture is known by
+    id: u32,
+    /// what its picture is known by, and where its key frames are, in seconds
     mark: (usize, u64),
+    keys: Vec<f64>,
     /// how many samples of sound it had
     pub len: usize,
     pub ending: &'static str,
@@ -88,7 +96,27 @@ impl Film {
     pub fn new(input: Input, movie: &Movie, len: usize) -> Option<Film> {
         let name = input.name().to_lowercase();
         let ending = ["mov", "m4v"].into_iter().find(|e| name.ends_with(e)).unwrap_or("mp4");
-        Some(Film { input, sound: movie.sound, mark: movie.picture_mark()?, len, ending })
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Some(Film { input, sound: movie.sound, id, mark: movie.picture_mark()?, keys: movie.keys().unwrap_or_default(), len, ending })
+    }
+
+    /// its sound, with every sample knowing where in the video it belongs
+    pub fn marked(&self, t: &Track) -> Track {
+        t.with_scenes([(t.len(), Some(Scene { film: self.id, at: 0.0, step: 1.0 / t.rate as f64 }))])
+    }
+
+    /// what the picture has to become to go with a track. nothing if it can stay as it is.
+    pub fn parts(&self, t: &Track) -> Option<Vec<Part>> {
+        let rate = t.rate as f64;
+        let all = t.scenes(0..t.len());
+        let part = |(n, s): &(usize, Option<Scene>)| {
+            let s = s.filter(|s| s.film == self.id);
+            (*n as f64 / rate, s.map(|s| (s.at, s.step * rate)))
+        };
+        let parts: Vec<Part> = all.iter().map(part).collect();
+        let whole = |p: &Part| p.1.is_some_and(|(from, speed)| from.abs() * rate < 0.5 && (speed - 1.0).abs() < 1e-6);
+        (t.len() != self.len || parts.len() != 1 || !whole(&parts[0])).then_some(parts)
     }
 
     pub fn input(&self) -> &Input {
@@ -99,9 +127,20 @@ impl Film {
         if self.ending == "mov" { "video/quicktime" } else { "video/mp4" }
     }
 
-    /// roughly how many bytes it will have with new sound
-    pub fn size(&self, seconds: f64, channels: usize) -> f64 {
-        self.mark.1 as f64 + seconds * Self::kbps(channels) as f64 * 125.0
+    /// roughly how many bytes it will have with a track
+    pub fn size(&self, t: &Track) -> f64 {
+        let left = self.parts(t).map_or(1.0, |parts| {
+            let (mut used, mut last) = (0.0, f64::MAX);
+            for (len, (from, speed)) in parts.iter().filter_map(|p| p.1.map(|w| (p.0, w))) {
+                // everything since the last key frame has to stay
+                let key = self.keys[..self.keys.partition_point(|&k| k <= from)].last().copied().unwrap_or(0.0).min(from);
+                let start = if (key..=from).contains(&last) { last } else { key };
+                last = from + len * speed;
+                used += last - start;
+            }
+            used * t.rate as f64 / self.len.max(1) as f64
+        });
+        self.mark.1 as f64 * left + t.seconds() * Self::kbps(t.channels) as f64 * 125.0
     }
 
     fn kbps(channels: usize) -> u32 {
@@ -111,11 +150,14 @@ impl Film {
     pub async fn with_sound(&self, tick: &Tick, t: &Track) -> Result<Vec<Bit>, Fail> {
         let sound = aac(tick, t, 0..t.len(), Self::kbps(t.channels)).await?;
         let mut file = self.input.open().map_err(|e| Fail::because(format!("could not open the video again: {e}")))?;
-        let mut movie = Movie::read(&mut *file).filter(|m| m.picture_mark() == Some(self.mark));
-        if let Some(m) = &mut movie {
-            m.sound = self.sound;
-        }
-        movie.and_then(|m| m.with_sound(&sound)).ok_or_else(|| Fail::because("the video changed since it was opened"))
+        let changed = || Fail::because("the video changed since it was opened");
+        let mut movie = Movie::read(&mut *file).filter(|m| m.picture_mark() == Some(self.mark)).ok_or_else(changed)?;
+        movie.sound = self.sound;
+        let cut = match self.parts(t) {
+            Some(parts) => Some(movie.cut(&parts).ok_or_else(|| Fail::because("nothing of the picture is left"))?),
+            None => None,
+        };
+        movie.with_sound(&sound, cut.as_ref()).ok_or_else(changed)
     }
 }
 
@@ -138,11 +180,19 @@ struct Trak<'a> {
 }
 
 /// one chunk of a track: where it is in the file, and when it is needed
-struct Chunk {
-    track: usize,
-    nth: usize,
-    time: f64,
-    bit: Bit,
+pub struct Chunk {
+    pub track: usize,
+    pub nth: usize,
+    pub time: f64,
+    pub bit: Bit,
+}
+
+/// chunks are made of these, for a video that is one frame each
+pub struct Sample {
+    pub chunk: usize,
+    pub bytes: Range<u64>,
+    /// when it is decoded, in steps of the track
+    pub time: i64,
 }
 
 impl Movie {
@@ -200,8 +250,11 @@ impl Movie {
     /// which parts of the sound are played, in seconds: from where, or nothing for silence, and for how long.
     /// cutting a video on a phone often only changes this list.
     pub fn played(&self) -> Vec<(Option<f64>, f64)> {
+        self.traks().find(|t| t.id == self.sound).map(|t| self.list(&t)).unwrap_or_default()
+    }
+
+    fn list(&self, trak: &Trak) -> Vec<(Option<f64>, f64)> {
         let look = || {
-            let trak = self.traks().find(|t| t.id == self.sound)?;
             let (elst, scale) = (find(trak.atom.body, &[b"edts", b"elst"])?, self.scale()?);
             let long = elst.first() == Some(&1);
             let rows = elst.get(8..)?.chunks_exact(if long { 20 } else { 12 }).take(u32_at(elst, 4)? as usize);
@@ -260,10 +313,59 @@ impl Movie {
         Some((all.len(), all.iter().map(|c| c.bit.size()).sum()))
     }
 
-    /// the same file with other sound
-    fn with_sound(&self, sound: &Aac) -> Option<Vec<Bit>> {
-        let mut list = self.picture()?;
-        let traks: Vec<Trak> = self.traks().filter(|t| t.kind != *b"soun").collect();
+    fn pictures(&self) -> Option<(Trak<'_>, &[u8])> {
+        let trak = self.traks().find(|t| t.kind == *b"vide")?;
+        let stbl = find(trak.atom.body, &[b"mdia", b"minf", b"stbl"])?;
+        Some((trak, stbl))
+    }
+
+    /// when the key frames are shown, in seconds
+    fn keys(&self) -> Option<Vec<f64>> {
+        let (trak, stbl) = self.pictures()?;
+        let start = self.list(&trak).iter().find_map(|r| r.0).unwrap_or(0.0);
+        Some(cut::keys(stbl)?.into_iter().map(|t| t as f64 / trak.scale - start).collect())
+    }
+
+    /// the picture, cut into other parts
+    fn cut(&self, parts: &[Part]) -> Option<Cut> {
+        let (trak, stbl) = self.pictures()?;
+        // the picture can have been cut before
+        let mut list = self.list(&trak);
+        if list.is_empty() {
+            list.push((Some(0.0), f64::INFINITY));
+        }
+        let mut all: Vec<Part> = vec![];
+        for &(len, what) in parts {
+            let Some((from, speed)) = what else {
+                all.push((len, None));
+                continue;
+            };
+            let (mut begin, until) = (0.0, from + len * speed);
+            for &(start, n) in &list {
+                let (a, b) = (from.max(begin), until.min(begin + n));
+                if a < b {
+                    all.push(((b - a) / speed, start.map(|s| (s + a - begin, speed))));
+                }
+                begin += n;
+            }
+            let rest = (until - from.max(begin)) / speed;
+            if rest > 0.0 {
+                all.push((rest, None));
+            }
+        }
+        Cut::new(stbl, trak.scale, &all)
+    }
+
+    /// the same file with other sound, and with another picture if that was cut
+    fn with_sound(&self, sound: &Aac, cut: Option<&Cut>) -> Option<Vec<Bit>> {
+        let mut traks: Vec<Trak> = self.traks().filter(|t| if cut.is_some() { t.kind == *b"vide" } else { t.kind != *b"soun" }).collect();
+        let mut list = match cut {
+            Some(c) => {
+                traks.truncate(1);
+                c.chunks(0)
+            }
+            None => self.picture()?,
+        };
         let mut new = sound.chunks(traks.len()).peekable();
         let mut order = vec![];
         for c in list.drain(..) {
@@ -282,13 +384,13 @@ impl Movie {
             p.resize(p.len().max(c.nth + 1), 0);
         }
         // the first time only shows how long it gets
-        let mut moov = self.described(&traks, &places, sound, long)?;
+        let mut moov = self.described(&traks, &places, sound, cut, long)?;
         let mut at = (self.ftyp.len() + moov.len() + 16) as u64;
         for c in &order {
             places[c.track][c.nth] = at;
             at += c.bit.size();
         }
-        moov = self.described(&traks, &places, sound, long)?;
+        moov = self.described(&traks, &places, sound, cut, long)?;
 
         let mut head = [&self.ftyp[..], &moov].concat();
         head.extend_from_slice(b"\0\0\0\x01mdat");
@@ -303,34 +405,45 @@ impl Movie {
         Some(bits)
     }
 
-    fn described(&self, traks: &[Trak], places: &[Vec<u64>], sound: &Aac, long: bool) -> Option<Vec<u8>> {
+    fn described(&self, traks: &[Trak], places: &[Vec<u64>], sound: &Aac, cut: Option<&Cut>, long: bool) -> Option<Vec<u8>> {
         // apple's own format describes sound a little differently
         let mov = self.ftyp.get(8..12).is_none_or(|brand| brand == b"qt  ");
         let scale = self.scale()?;
+        let seconds = sound.len as f64 / sound.rate as f64;
         let mut out = vec![];
         for a in atoms(&self.moov) {
             if a.name != *b"trak" {
-                out.extend_from_slice(a.whole);
+                if a.name == *b"mvhd" && cut.is_some() {
+                    out.extend(with_length(a, 16, 24, seconds * scale));
+                } else {
+                    out.extend_from_slice(a.whole);
+                }
                 continue;
             }
             let same = |t: &Trak| std::ptr::eq(t.atom.whole, a.whole);
-            if let Some(k) = traks.iter().position(same) {
+            if let Some((c, _)) = cut.zip(traks.iter().find(|t| same(t))) {
+                out.extend(changed(a, &mut |a| match &a.name {
+                    b"tkhd" => {
+                        let elst = be(&[0, 1, (seconds * scale).round() as u32, c.start as u32, 1 << 16]);
+                        Some([with_length(a, 20, 28, seconds * scale), atom(b"edts", &[&atom(b"elst", &[&elst])])].concat())
+                    }
+                    b"edts" | b"tref" => Some(vec![]),
+                    b"mdhd" => with_scale(with_length(a, 16, 24, c.end as f64), c.scale),
+                    b"stbl" => c.stbl(a.body, &places[0], long),
+                    _ => None,
+                }));
+            } else if let Some(k) = traks.iter().position(same) {
                 out.extend(changed(a, &mut |a| match &a.name {
                     b"stco" | b"co64" => Some(offsets(&places[k], long)),
                     _ => None,
                 }));
             } else if self.traks().any(|t| same(&t) && t.id == self.sound) {
                 out.extend(changed(a, &mut |a| match &a.name {
-                    b"tkhd" => Some([with_length(a, 20, 28, sound.len as f64 * scale / sound.rate as f64), sound.edts(scale)].concat()),
+                    b"tkhd" => Some([with_length(a, 20, 28, seconds * scale), sound.edts(scale)].concat()),
                     b"edts" => Some(vec![]),
                     // the others point at sound that is gone
-                    b"tref" if find(a.body, &[b"chap"]).is_none() => Some(vec![]),
-                    b"mdhd" => {
-                        let mut m = with_length(a, 16, 24, (sound.sizes.len() * Aac::FRAME) as f64);
-                        let at = if a.body.first() == Some(&1) { 28 } else { 20 };
-                        m.get_mut(at..at + 4)?.copy_from_slice(&sound.rate.to_be_bytes());
-                        Some(m)
-                    }
+                    b"tref" if cut.is_some() || find(a.body, &[b"chap"]).is_none() => Some(vec![]),
+                    b"mdhd" => with_scale(with_length(a, 16, 24, (sound.sizes.len() * Aac::FRAME) as f64), sound.rate),
                     b"stbl" => Some(sound.stbl(&places[traks.len()], long, mov)),
                     _ => None,
                 }));
@@ -365,7 +478,14 @@ fn with_length(a: Atom, short: usize, long: usize, len: f64) -> Vec<u8> {
     atom(&a.name, &[&b])
 }
 
-fn offsets(places: &[u64], long: bool) -> Vec<u8> {
+/// the same for the steps per second of a whole atom
+fn with_scale(mut a: Vec<u8>, scale: u32) -> Option<Vec<u8>> {
+    let at = if a.get(8) == Some(&1) { 28 } else { 20 };
+    a.get_mut(at..at + 4)?.copy_from_slice(&scale.to_be_bytes());
+    Some(a)
+}
+
+pub fn offsets(places: &[u64], long: bool) -> Vec<u8> {
     let mut b = be(&[0, places.len() as u32]);
     if long {
         places.iter().for_each(|p| b.extend_from_slice(&p.to_be_bytes()));
@@ -377,32 +497,46 @@ fn offsets(places: &[u64], long: bool) -> Vec<u8> {
 }
 
 fn chunks(track: usize, stbl: &[u8], scale: f64) -> Option<Vec<Chunk>> {
+    let mut out: Vec<Chunk> = vec![];
+    for s in samples(stbl)? {
+        match out.last_mut() {
+            Some(Chunk { nth, bit: Bit::Old(r), .. }) if *nth == s.chunk => r.end = s.bytes.end,
+            _ => out.push(Chunk { track, nth: s.chunk, time: s.time as f64 / scale, bit: Bit::Old(s.bytes) }),
+        }
+    }
+    Some(out)
+}
+
+pub fn samples(stbl: &[u8]) -> Option<Vec<Sample>> {
     let table = |name| find(stbl, &[name]);
     let places: Vec<u64> = match table(b"stco") {
         Some(b) => b.get(8..)?.as_chunks().0.iter().map(|c| u32::from_be_bytes(*c) as u64).collect(),
         None => table(b"co64")?.get(8..)?.as_chunks().0.iter().map(|c| u64::from_be_bytes(*c)).collect(),
     };
     let (stsz, stsc, stts) = (table(b"stsz")?, table(b"stsc")?, table(b"stts")?);
-    let (each, count) = (u32_at(stsz, 4)? as u64, u32_at(stsz, 8)? as usize);
+    let (each, count) = (u32_at(stsz, 4)?, u32_at(stsz, 8)? as usize);
     let runs: Vec<(usize, usize)> =
         stsc.get(8..)?.as_chunks::<12>().0.iter().filter_map(|r| Some((u32_at(r, 0)? as usize, u32_at(r, 4)? as usize))).collect();
     let mut steps = stts.get(8..)?.as_chunks::<8>().0.iter().filter_map(|r| Some((u32_at(r, 0)?, u32_at(r, 4)?)));
     let (mut left, mut step) = (0, 0);
-    let (mut run, mut sample, mut time) = (0, 0, 0u64);
-    let mut out = Vec::with_capacity(places.len());
-    for (nth, start) in places.into_iter().enumerate() {
-        while runs.get(run + 1).is_some_and(|r| r.0 <= nth + 1) {
+    let (mut run, mut time) = (0, 0);
+    let mut out = vec![];
+    for (chunk, mut at) in places.into_iter().enumerate() {
+        while runs.get(run + 1).is_some_and(|r| r.0 <= chunk + 1) {
             run += 1;
         }
-        let (begin, mut size) = (time, 0);
-        for _ in 0..runs.get(run)?.1.min(count - sample) {
-            size += if each > 0 { each } else { u32_at(stsz, 12 + sample * 4)? as u64 };
+        for _ in 0..runs.get(run)?.1.min(count - out.len()) {
+            let end = at.checked_add(if each > 0 { each } else { u32_at(stsz, 12 + out.len() * 4)? } as u64)?;
             while left == 0 {
                 (left, step) = steps.next()?;
             }
-            (left, time, sample) = (left - 1, time + step as u64, sample + 1);
+            // a day of a thousand frames per second
+            if out.len() > 100_000_000 {
+                return None;
+            }
+            out.push(Sample { chunk, bytes: at..end, time });
+            (left, time, at) = (left - 1, time + step as i64, end);
         }
-        out.push(Chunk { track, nth, time: begin as f64 / scale, bit: Bit::Old(start..start.checked_add(size)?) });
     }
     Some(out)
 }
@@ -530,7 +664,7 @@ mod tests {
             let t = Track::from_source(Source::new(48_000, vec![vec![0.1; 48_000 * 3]; 2]));
             let sound = wait(aac(&Tick::quiet(), &t, 0..t.len(), 128)).unwrap();
             let new: Vec<u8> = m
-                .with_sound(&sound)
+                .with_sound(&sound, None)
                 .unwrap()
                 .into_iter()
                 .flat_map(|b| match b {

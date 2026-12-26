@@ -2,6 +2,7 @@
 
 use crate::{
     audio::Source,
+    cut::Part,
     decode,
     doc::Doc,
     effects::{self, Done, Effect},
@@ -138,7 +139,7 @@ impl Wanted {
     async fn bits(&self, tick: &Tick) -> Result<Vec<Bit>, Fail> {
         match &self.to {
             To::Sound(f, tags) => Ok(vec![Bit::New(encode::encode(tick, &self.track, self.part.clone(), *f, tags).await?)]),
-            To::Film(f) => f.with_sound(tick, &self.track).await,
+            To::Film(f) => f.with_sound(tick, &self.track.slice(self.part.clone())).await,
         }
     }
 
@@ -340,6 +341,7 @@ impl App {
             let data = input.open().map_err(|e| Fail::because(format!("could not open {name}: {e}")))?;
             let (track, movie) = decode::open(&tick, data, &name).await?;
             let film = movie.and_then(|m| Film::new(input, &m, track.len()));
+            let track = film.as_ref().map_or_else(|| track.clone(), |f| f.marked(&track));
             Ok(Msg::Opened(New { name, track, film, recorded: false }))
         });
     }
@@ -442,6 +444,13 @@ impl App {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn write(&mut self, ctx: &egui::Context, path: std::path::PathBuf, what: Wanted) {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if let (To::Film(f), Some(Input::Path(old))) = (&what.to, what.to.from()) {
+            let same =
+                |a: &std::path::Path, b: &std::path::Path| a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
+            if same(old, &path) && f.parts(&what.track.slice(what.part.clone())).is_some() {
+                return self.say("that is the video you opened, and what you cut out would be lost. please pick another name.", true);
+            }
+        }
         self.start(ctx, format!("saving {name}"), move |tick| async move {
             let bits = what.bits(&tick).await?;
             platform::write(&path, what.to.from(), &bits).map_err(|e| Fail::because(format!("could not save: {e}")))?;
@@ -571,8 +580,11 @@ impl App {
                 }
             }
             Act::Save => {
-                if self.export.name.is_empty() {
-                    self.export.name = d.stem().to_string();
+                // a video that was cut should not end up in place of the whole one
+                let cut = d.film.as_ref().is_some_and(|f| f.parts(&d.track).is_some());
+                let names = [d.stem().to_string(), format!("{} cut", d.stem())];
+                if self.export.name.is_empty() || names.contains(&self.export.name) {
+                    self.export.name = names[cut as usize].clone();
                 }
                 self.export.only_sel = false;
                 (self.export.open, self.export.fresh) = (true, true);
@@ -708,10 +720,7 @@ impl App {
         let Some(d) = &self.doc else { return };
         let x = &self.export;
         let film = d.film.clone().filter(|_| x.kind == Kind::Film);
-        if film.as_ref().is_some_and(|f| f.len != d.track.len()) {
-            return;
-        }
-        let part = if x.only_sel && film.is_none() { d.target() } else { 0..d.track.len() };
+        let part = if x.only_sel { d.target() } else { 0..d.track.len() };
         let to = film.map_or_else(|| To::Sound(self.format(), d.tags.clone()), To::Film);
         let what = Wanted { track: d.track.clone(), part, to };
         let name = if x.name.trim().is_empty() { "sound".into() } else { x.name.trim().replace(['/', '\\', ':'], "-") };
@@ -955,27 +964,40 @@ impl App {
                 }
             };
             let film = film.filter(|_| x.kind == Kind::Film);
-            if let Some(s) = sel.as_ref().filter(|_| film.is_none()) {
+            if let Some(s) = &sel {
                 w::check(ui, &t, &mut x.only_sel, &format!("only the selection, {}", span(s.len() as f64 / track.rate as f64)));
             }
-            let part = sel.filter(|_| x.only_sel && film.is_none()).unwrap_or(0..track.len());
+            let part = sel.filter(|_| x.only_sel).unwrap_or(0..track.len());
             let peak = (0..track.channels).map(|c| track.overview(c, part.clone())).map(|b| b.hi.max(-b.lo)).fold(0.0, f32::max);
             if peak > 1.001 && format != (Format::Wav { bits: 32 }) {
                 ui.label(RichText::new("this is too loud and will crackle. loudness fixes that.").size(12.5).color(t.accent));
             }
-            let off = film.as_ref().map_or(0, |f| track.len() as i64 - f.len as i64);
-            if off != 0 {
-                let by = format!("{} {}", span(off.unsigned_abs() as f64 / track.rate as f64), if off < 0 { "shorter" } else { "longer" });
-                let text = format!("the sound is {by} now and no longer fits the picture. undo that, or save it as a sound file.");
-                ui.label(RichText::new(text).size(12.5).color(t.accent));
-            } else if film.is_some() {
-                ui.label(RichText::new("only the sound changes. the picture stays exactly as it is.").size(12.5).color(t.soft));
-            }
-            let size = film.map_or_else(|| format.size(&track, part.len()), |f| f.size(track.seconds(), track.channels));
+            let mut empty = false;
+            let size = match &film {
+                Some(f) => {
+                    let now = track.slice(part);
+                    let parts = f.parts(&now);
+                    let seen = |p: &Part| p.1.is_some();
+                    empty = parts.as_ref().is_some_and(|p| !p.iter().any(seen));
+                    let text = match &parts {
+                        None => "only the sound changes. the picture stays exactly as it is.",
+                        Some(_) if empty => "nothing of the picture is left. save it as a sound file.",
+                        Some(p) if p.iter().all(seen) => {
+                            "the picture is cut along with the sound, without encoding it again. some of the frames you cut out stay in the file, hidden."
+                        }
+                        Some(_) => {
+                            "the picture is cut along with the sound, and stands still where you added some. some of the frames you cut out stay in the file, hidden."
+                        }
+                    };
+                    ui.label(RichText::new(text).size(12.5).color(if empty { t.accent } else { t.soft }));
+                    f.size(&now)
+                }
+                None => format.size(&track, part.len()),
+            };
             let size = if size < 1e6 { format!("{:.0} kb", size / 1e3) } else { format!("{:.1} mb", size / 1e6) };
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(off == 0, |ui| go = w::button(ui, &t, icons::DOWNLOAD_SIMPLE, "save", true).clicked() || enter(ui));
+                ui.add_enabled_ui(!empty, |ui| go = w::button(ui, &t, icons::DOWNLOAD_SIMPLE, "save", true).clicked() || enter(ui));
                 ui.label(RichText::new(format!("about {size}")).size(12.5).color(t.faint));
             });
         });
