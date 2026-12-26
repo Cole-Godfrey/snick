@@ -25,7 +25,7 @@ function ctrl($letter) {
 }
 
 # slow enough for the suggestions that windows makes while someone types
-function write($text) {
+function spell($text) {
   foreach ($c in $text.ToCharArray()) {
     [System.Windows.Forms.SendKeys]::SendWait($c)
     sleep -Milliseconds 80
@@ -55,14 +55,14 @@ if ($name -eq "windows") {
   await "Save As"
   look 5-save-dialog
   ctrl A
-  write "C:\try\saved.opus"
+  spell "C:\try\saved.opus"
   press "{ENTER}"
   look 6-saved
   ls C:\try
   $shell.AppActivate($app.Id)
   ctrl O
   await "Open"
-  write "C:\try\saved.opus"
+  spell "C:\try\saved.opus"
   look 7-open-dialog
   press "{ENTER}"
   look 8-opened
