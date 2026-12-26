@@ -1,6 +1,6 @@
 //! an open file: the track, what is selected, and everything that can be undone
 
-use crate::{movie::Film, tags::Tags, track::Track, wave::View};
+use crate::{movie::Film, tags::Tags, track::Track, wave::View, words::Script};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -31,6 +31,9 @@ pub struct Doc {
     /// where the view is flying from and to, and since when
     pub flight: Option<(View, View, f64)>,
     pub version: u64,
+    /// what is said, as far as it was written down, with a new number whenever that changes
+    pub script: Script,
+    pub script_version: u64,
     undo: Vec<Step>,
     redo: Vec<Step>,
     saved: Track,
@@ -50,6 +53,8 @@ impl Doc {
             view: None,
             flight: None,
             version: next_version(),
+            script: Script::default(),
+            script_version: 0,
             undo: vec![],
             redo: vec![],
         }

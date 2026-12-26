@@ -3,9 +3,11 @@
 pub const ARROWS_IN_LINE_HORIZONTAL: &str = "\u{e530}";
 pub const ARROWS_MERGE: &str = "\u{ed3e}";
 pub const ARROWS_OUT_LINE_HORIZONTAL: &str = "\u{e534}";
+pub const ARROW_CLOCKWISE: &str = "\u{e036}";
 pub const ARROW_U_UP_LEFT: &str = "\u{e08a}";
 pub const ARROW_U_UP_RIGHT: &str = "\u{e08c}";
 pub const CHART_BAR: &str = "\u{e150}";
+pub const CHAT_TEXT: &str = "\u{e17a}";
 pub const CHECK: &str = "\u{e182}";
 pub const COMMAND: &str = "\u{e1c4}";
 pub const COPY: &str = "\u{e1ca}";

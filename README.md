@@ -2,9 +2,9 @@
 
 a small audio editor for mac, linux, windows and the browser. you can [try it in a tab](https://cole-godfrey.github.io/snick/) first, nothing gets uploaded.
 
-it works on videos too. when you cut the sound, the picture is cut along with it and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before.
+it can write down what's said, and when you delete words from that text they're gone from the sound. one click cuts out every um. videos work too. their picture is cut along with the sound and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before.
 
-![an astronaut on the moon explains what he's about to drop. the hiss goes away, the long pauses are cut out of the sound and the picture, and it's saved as a video again](.github/demo.webp)
+![an astronaut on the moon explains what he's about to drop. what he says gets written down, a sentence is deleted from the text and it's gone from the video, then the long pauses go too](.github/demo.webp)
 
 it's for when audacity is too much and the websites are full of ads. open a file, cut out what's wrong, make the voice clearer, save it.
 
@@ -21,6 +21,7 @@ it's for when audacity is too much and the websites are full of ads. open a file
 ## what it does
 
 - **cut, copy, paste.** edits take no time, even in an hour of sound, and can all be undone. joints get blended, so they don't click
+- **words** writes down what's said. you can cut by deleting words, cut out all the ums at once, click a word to go there, and save it all as subtitles or plain text. [how that works](#writing-down-whats-said)
 - **clean voice** takes hiss, hum and traffic out of speech
 - **shorten pauses** marks what it's going to take out while you move the slider
 - **loudness** for podcasts (-16 lufs), music (-14) or tv (-23)
@@ -30,7 +31,7 @@ it's for when audacity is too much and the websites are full of ads. open a file
 - colors show how high the sound is, from red for bass to turquoise for hiss. `s` shows the whole spectrum
 - on [omarchy](https://omarchy.org) it takes the colors of your theme ([eight of them](.github/themes.webp)) and changes along with it
 
-it opens wav, mp3, flac, ogg, opus, m4a, aiff and caf, and mp4, mov, mkv and webm videos. it saves mp3, m4a, wav, flac and opus, and videos as mp4 or mov. mp3, m4a and flac files keep their title, artist and cover.
+it opens wav, mp3, flac, ogg, opus, m4a, aiff and caf, and mp4, mov, mkv and webm videos. it saves mp3, m4a, wav, flac and opus, videos as mp4 or mov, and text as srt, vtt or txt. mp3, m4a and flac files keep their title, artist and cover.
 
 ## keys
 
@@ -41,6 +42,7 @@ it opens wav, mp3, flac, ogg, opus, m4a, aiff and caf, and mp4, mov, mkv and web
 | `space` `l` `r` | play, loop, record |
 | `del` `k` `m` | delete, keep only this, silence |
 | `i` `o` | fade in, fade out |
+| `w` | write down what's said |
 | `+` `-` `0` `z` | zoom in, out, to everything, to the selection |
 | `s` `?` | spectrum, all keys |
 
@@ -52,9 +54,21 @@ the main things work from a terminal too, so you can put them in a script:
 
 ```sh
 snick talk.mp4 -o short.mp4 --clean --pauses
+snick talk.mp4 -o short.mp4 --ums --english
+snick short.mp4 -o short.srt --english
 ```
 
 `snick --help` has the rest. on a mac the program is inside the app, at `snick.app/Contents/MacOS/snick`.
+
+## writing down what's said
+
+this is done by [whisper](https://github.com/openai/whisper), a speech model by openai that knows 99 languages. it runs on your computer, in the browser too. the first time, snick gets the model from hugging face. there's a quick one (60 mb) and a more exact one (190 mb).
+
+an hour of talking takes about a minute on my mac, or three in the browser. in a [nasa podcast](https://www.nasa.gov/podcasts/houston-we-have-a-podcast/chapea-2-back-on-earth/) with five people, 95 of 100 words from the quick model were the same as in nasa's own transcript.
+
+whisper likes to leave out ums. for english, snick makes it believe that the text before was full of them, and then it writes most of them down too. in that podcast it found 269, and cutting them made it almost two minutes shorter.
+
+whisper only knows roughly when a word was said, which isn't enough to cut there. so snick has a small part of its own that finds where words begin and end. in a test with 540 recordings of people reading it was off by 15 thousandths of a second on average.
 
 ## cutting videos
 
@@ -66,10 +80,10 @@ mkv and webm files become an mp4 with the same picture when you save them. older
 
 ## how it works
 
-a file is read once and never changed after that. what you edit is a list of pieces that point into it, so a cut is a new list with one more piece, and undo is the old list. it's written in rust with [egui](https://github.com/emilk/egui), and the browser version is the same code. the voice cleaning is a rust version of [rnnoise](https://jmvalin.ca/demo/rnnoise/), a small neural network that runs on your computer.
+a file is read once and never changed after that. what you edit is a list of pieces that point into it, so a cut is a new list with one more piece, and undo is the old list. it's written in rust with [egui](https://github.com/emilk/egui), and the browser version is the same code. the voice cleaning is a rust version of [rnnoise](https://jmvalin.ca/demo/rnnoise/), a small neural network. whisper is written in rust here too, about 900 lines without any machine learning library, so it also runs in a browser tab.
 
 to build it, run `cargo run --release`, or `trunk serve --release` for the browser.
 
 ## license
 
-mit. the parts it's made of are listed in `licenses.txt` in every download. the demo is david scott with a hammer and a feather on the moon in 1971, and the sample in the app is neil armstrong. both are from nasa.
+mit. the parts it's made of are listed in `licenses.txt` in every download. the demo is david scott with a hammer and a feather on the moon in 1971, and the sample in the app is neil armstrong. both are from nasa. the part that finds where words begin and end learned that from [librispeech](https://www.openslr.org/12) (cc by 4.0).

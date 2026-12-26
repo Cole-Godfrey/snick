@@ -4,10 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>snick, a small audio editor</title>
-    <meta name="description" content="cut, clean and save sound in your browser. it works with videos too, and cuts their picture along without encoding it again. nothing is uploaded." />
+    <meta name="description" content="cut, clean and save sound in your browser. it can write down what is said, so you can cut by deleting words. works with videos too, and nothing is uploaded." />
     <meta name="theme-color" content="#1b1713" />
     <meta property="og:title" content="snick, a small audio editor" />
-    <meta property="og:description" content="cut, clean and save sound in your browser. it works with videos too, and cuts their picture along without encoding it again. nothing is uploaded." />
+    <meta property="og:description" content="cut, clean and save sound in your browser. it can write down what is said, so you can cut by deleting words. works with videos too, and nothing is uploaded." />
     <meta property="og:url" content="https://cole-godfrey.github.io/snick/" />
     <meta property="og:image" content="https://cole-godfrey.github.io/snick/preview.png" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -16,7 +16,7 @@
       data-trunk
       rel="rust"
       data-wasm-opt="3"
-      data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-reference-types --enable-multivalue --enable-sign-ext --enable-mutable-globals"
+      data-wasm-opt-params="--enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-reference-types --enable-multivalue --enable-sign-ext --enable-mutable-globals"
     />
     <link data-trunk rel="icon" href="assets/icon.png" />
     <link data-trunk rel="copy-file" href="assets/preview.png" />
@@ -54,6 +54,11 @@
     <canvas id="snick"></canvas>
     <div id="loading">loading</div>
     <script>
+      // the smallest program with simd in it, which older browsers do not know
+      const simd = [0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11];
+      if (!WebAssembly.validate(new Uint8Array(simd)))
+        document.getElementById("loading").textContent =
+          "this browser is too old for snick. it needs chrome 96, firefox 89, safari 16.4 or something newer. the desktop version does not need one.";
       // undo belongs to the app. safari would bring back a closed tab.
       addEventListener("keydown", (e) => {
         if ((e.metaKey || e.ctrlKey) && "zya".includes(e.key.toLowerCase())) e.preventDefault();

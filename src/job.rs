@@ -22,6 +22,9 @@ impl Fail {
     }
 }
 
+/// what `done` is when everything is
+const ALL: f32 = (1 << 30) as f32;
+
 #[derive(Default)]
 struct Shared {
     done: AtomicU32,
@@ -31,7 +34,7 @@ struct Shared {
 /// handed to long work so it can say how far it is, and notice when it should stop
 pub struct Tick {
     shared: Arc<Shared>,
-    /// which part of the whole this covers
+    /// where the part of the whole that this covers begins, and how much it is
     part: (f32, f32),
     wake: Option<egui::Context>,
     last: std::cell::Cell<Instant>,
@@ -43,31 +46,49 @@ impl Tick {
         Tick { shared: Arc::default(), part: (0.0, 1.0), wake: None, last: Instant::now().into() }
     }
 
-    /// the same work, but covering only `a..b` of the progress bar
+    /// the same work, but covering only `a..b` of the progress bar. with nothing in between it does not move the bar.
     pub fn part(&self, a: f32, b: f32) -> Tick {
-        let (lo, hi) = self.part;
-        Tick {
-            shared: self.shared.clone(),
-            part: (lo + (hi - lo) * a, lo + (hi - lo) * b),
-            wake: self.wake.clone(),
-            last: self.last.get().into(),
-        }
+        let (from, all) = self.part;
+        Tick { shared: self.shared.clone(), part: (from + all * a, all * (b - a)), wake: self.wake.clone(), last: self.last.get().into() }
     }
 
     pub async fn at(&self, done: f32) -> Result<(), Fail> {
+        if self.last.get().elapsed().as_millis() >= 12 {
+            let (from, all) = self.part;
+            if all > 0.0 {
+                self.shared.done.store(((from + all * done.clamp(0.0, 1.0)) * ALL) as u32, Relaxed);
+            }
+            self.show();
+        }
+        self.rest().await
+    }
+
+    /// for several threads that work on the same thing: this much more of it is done
+    pub fn add(&self, more: f32) {
+        self.shared.done.fetch_add((more * self.part.1 * ALL) as u32, Relaxed);
+        self.show();
+    }
+
+    fn show(&self) {
+        match &self.wake {
+            Some(ctx) => ctx.request_repaint(),
+            #[cfg(target_arch = "wasm32")]
+            None => crate::helpers::far(self.shared.done.load(Relaxed) as f32 / ALL),
+            #[cfg(not(target_arch = "wasm32"))]
+            None => {}
+        }
+    }
+
+    /// for steps that do not know how far everything is
+    pub async fn rest(&self) -> Result<(), Fail> {
         if self.shared.stop.load(Relaxed) {
             return Err(Fail::Stopped);
         }
         if self.last.get().elapsed().as_millis() < 12 {
             return Ok(());
         }
-        let (lo, hi) = self.part;
-        self.shared.done.store((lo + (hi - lo) * done.clamp(0.0, 1.0)).to_bits(), Relaxed);
-        if let Some(ctx) = &self.wake {
-            ctx.request_repaint();
-        }
         #[cfg(target_arch = "wasm32")]
-        {
+        if web_sys::window().is_some() {
             // a tab dies when it runs out of memory, so this stops in time
             let mut spare = Vec::<u8>::new();
             let full = spare.try_reserve_exact(64 << 20).is_err();
@@ -84,10 +105,22 @@ impl Tick {
     }
 }
 
+/// a message to itself comes back as soon as the browser did everything else. a timer would do too, but tabs in the
+/// background only get one of those per second.
 #[cfg(target_arch = "wasm32")]
 async fn breathe() {
+    thread_local!(static ECHO: web_sys::MessageChannel = {
+        let c = web_sys::MessageChannel::new().unwrap();
+        c.port1().start();
+        c
+    });
+    let once = web_sys::AddEventListenerOptions::new();
+    once.set_once(true);
     let wait = js_sys::Promise::new(&mut |done, _| {
-        web_sys::window().unwrap().set_timeout_with_callback(&done).unwrap();
+        ECHO.with(|c| {
+            let _ = c.port1().add_event_listener_with_callback_and_add_event_listener_options("message", &done, &once);
+            let _ = c.port2().post_message(&wasm_bindgen::JsValue::NULL);
+        });
     });
     let _ = wasm_bindgen_futures::JsFuture::from(wait).await;
 }
@@ -123,7 +156,7 @@ impl<T: Send + 'static> Job<T> {
     }
 
     pub fn done(&self) -> f32 {
-        f32::from_bits(self.shared.done.load(Relaxed))
+        self.shared.done.load(Relaxed) as f32 / ALL
     }
 
     pub fn poll(&self) -> Option<Result<T, Fail>> {

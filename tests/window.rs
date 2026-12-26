@@ -10,9 +10,11 @@ use snick::{
     audio::Source,
     doc::Doc,
     encode, job,
+    listen::Choice,
     platform::Input,
     tags::Tags,
     track::Track,
+    words::{Part, Word, is_um},
 };
 
 struct Test(Harness<'static, Option<App>>);
@@ -276,7 +278,7 @@ impl eframe::Storage for Stored {
 }
 
 #[test]
-fn the_picked_colours_come_back() {
+fn what_was_picked_comes_back() {
     let mut stored = Stored::default();
     let start = |stored: &Stored| {
         let mut t = Test::new();
@@ -295,8 +297,14 @@ fn the_picked_colours_come_back() {
     let mut t = start(&stored);
     assert_eq!(t.app().theme, picked);
     t.click("dark colours");
+    t.load("talk.wav", 3);
+    t.key(Modifiers::NONE, Key::W);
+    t.click("another language");
+    t.click("more exact");
     eframe::App::save(t.0.state_mut().as_mut().unwrap(), &mut stored);
-    assert_eq!(start(&stored).app().theme, first);
+    let t = start(&stored);
+    assert_eq!(t.app().theme, first);
+    assert_eq!(t.app().text.choice, Choice { english: false, careful: true });
 }
 
 /// the colours are ours, whatever the computer is set to
@@ -521,4 +529,70 @@ fn closing_waits_for_a_file_that_is_being_saved() {
     assert!(std::fs::read(&path).unwrap().len() > 1_000_000);
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// as if it had been written down already
+fn with_words(t: &mut Test, text: &str) {
+    t.change(|app, _| {
+        let d = app.doc.as_mut().unwrap();
+        let film = d.track.scenes(0..1)[0].1.unwrap().film;
+        let word = |i: usize, w: &str| Word { text: format!(" {w}"), um: is_um(w, true), film, from: i as f64 + 0.2, to: i as f64 + 0.9 };
+        let words = text.split(' ').enumerate().map(|(i, w)| word(i, w)).collect();
+        d.script.add(Part { film, from: 0.0, to: 8.0, words });
+        d.script_version += 1;
+    });
+    t.0.run_steps(2);
+}
+
+#[test]
+fn words_can_be_cut_like_text() {
+    let mut t = Test::new();
+    t.load("talk.wav", 8);
+    t.key(Modifiers::NONE, Key::W);
+    assert!(t.sees("write it down"));
+    with_words(&mut t, "one two three. four five six. seven eight");
+    assert!(t.sees("one two three. four five six. seven eight"));
+    let text = t.0.query_all_by_label_contains("one two three.").next().unwrap().rect();
+    // the second word, then up to the fourth
+    let at = |t: &Test, i: usize| text.min + t.app().text.place(i).center().to_vec2();
+    let (two, four) = (at(&t, 1), at(&t, 3));
+    t.0.hover_at(two);
+    t.0.step();
+    for pressed in [true, false] {
+        t.0.event(Event::PointerButton { pos: two, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        t.0.step();
+    }
+    t.0.run_steps(2);
+    assert_eq!((t.doc().cursor as f64 / t.doc().track.rate as f64 * 10.0).round(), 12.0);
+    t.drag(two, four);
+    assert!(t.selected() > 2.7 && t.selected() < 3.3, "{}", t.selected());
+    t.click("cut these words out");
+    assert!(t.sees("one five six. seven eight"));
+    assert!((t.seconds() - 5.0).abs() < 0.3, "{}", t.seconds());
+    t.key(Modifiers::COMMAND, Key::Z);
+    assert!(t.sees("one two three. four five six. seven eight"));
+    // three clicks take a sentence
+    let five = at(&t, 4);
+    for _ in 0..3 {
+        for pressed in [true, false] {
+            t.0.event(Event::PointerButton { pos: five, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            t.0.step();
+        }
+    }
+    t.0.run_steps(2);
+    t.key(Modifiers::NONE, Key::Delete);
+    assert!(t.sees("one two three. seven eight"));
+}
+
+#[test]
+fn one_click_cuts_out_every_um() {
+    let mut t = Test::new();
+    t.load("talk.wav", 8);
+    t.key(Modifiers::NONE, Key::W);
+    with_words(&mut t, "So, um, this works. Uh, um, very well.");
+    t.click("cut out 3 ums");
+    assert!(t.sees("So this works. Very well."));
+    assert!((t.seconds() - 5.0).abs() < 0.4, "{}", t.seconds());
+    t.key(Modifiers::COMMAND, Key::Z);
+    assert!(t.sees("cut out 3 ums") && t.seconds() == 8.0);
 }

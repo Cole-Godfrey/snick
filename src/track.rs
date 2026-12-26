@@ -5,14 +5,21 @@
 use crate::audio::{Bin, Source, Sum};
 use std::{ops::Range, sync::Arc};
 
-/// the moment of a video that a sample belongs to, so that the picture can be cut like the sound
+/// the moment of a file that a sample comes from, so that its picture and the words in it can be cut like the sound
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scene {
-    /// which video
+    /// which file
     pub film: u32,
     /// in seconds, and how much later the next sample is
     pub at: f64,
     pub step: f64,
+}
+
+/// a number for a file that was just opened
+pub fn film() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Scene {
@@ -193,6 +200,11 @@ impl Track {
             }
         }
         out
+    }
+
+    /// the sound of a whole file, with every sample knowing where in it that was
+    pub fn marked(&self, film: u32) -> Track {
+        self.with_scenes([(self.len(), Some(Scene { film, at: 0.0, step: 1.0 / self.rate as f64 }))])
     }
 
     /// the same sound, belonging to other moments

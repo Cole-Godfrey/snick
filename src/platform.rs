@@ -2,6 +2,7 @@
 
 use crate::{
     job::{Fail, Tick},
+    listen::Choice,
     movie::{Bit, Movie},
 };
 use std::sync::{Arc, mpsc::Sender};
@@ -131,6 +132,80 @@ pub fn write(path: &std::path::Path, from: Option<&Input>, bits: &[Bit]) -> std:
     done
 }
 
+/// whether somebody most likely speaks english
+#[cfg(not(target_arch = "wasm32"))]
+pub fn english() -> bool {
+    let set = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let language = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(set);
+    language.is_none_or(|l| ["en", "C", "POSIX"].iter().any(|e| l.starts_with(e)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn model_path(c: Choice) -> Option<std::path::PathBuf> {
+    Some(eframe::storage_dir("snick")?.join("speech").join(c.name()))
+}
+
+/// whether it was used before
+#[cfg(not(target_arch = "wasm32"))]
+pub fn has_model(c: Choice) -> bool {
+    model_path(c).and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.len() == c.size())
+}
+
+/// gets a model for speech, from the disk if it is there
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn model(tick: &Tick, c: Choice) -> Result<crate::speech::Model, Fail> {
+    let path = model_path(c).ok_or_else(|| Fail::because("there is no place to keep the speech model"))?;
+    if !has_model(c) {
+        download(tick, c, &path)?;
+    }
+    let read = |f| crate::speech::Model::read(&mut std::io::BufReader::with_capacity(1 << 20, f));
+    let model = std::fs::File::open(&path).ok().and_then(read);
+    model.ok_or_else(|| {
+        // the next try gets a new one
+        let _ = std::fs::remove_file(&path);
+        Fail::because("the speech model is broken, please try again")
+    })
+}
+
+/// every system has a program for this, so snick needs no code for encrypted connections
+#[cfg(not(target_arch = "wasm32"))]
+fn download(tick: &Tick, c: Choice, path: &std::path::Path) -> Result<(), Fail> {
+    use std::process::{Command, Stdio};
+    let failed = |why: &str| Fail::because(format!("could not get the speech model{why}"));
+    let folder = path.parent().unwrap_or(path);
+    std::fs::create_dir_all(folder).map_err(|e| failed(&format!(": {e}")))?;
+    let part = path.with_extension(format!("{}.part", std::process::id()));
+    let start = |program: &str, args: &[&str]| {
+        let mut p = Command::new(program);
+        p.args(args).arg(&part).arg(c.address()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut p, 0x0800_0000);
+        p.spawn()
+    };
+    let mut child = start("curl", &["-fsSL", "-o"]).or_else(|_| start("wget", &["-qO"])).map_err(|_| {
+        failed(&format!(", because neither curl nor wget is installed. you can also put {} into {}", c.address(), folder.display()))
+    })?;
+    let size = || std::fs::metadata(&part).map_or(0, |m| m.len());
+    let done = loop {
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(s)) if s.success() && size() == c.size() => break Ok(()),
+            _ => break Err(failed(". are you offline?")),
+        }
+        if let Err(e) = crate::job::wait(tick.at(size() as f32 / c.size() as f32)) {
+            break Err(e);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let done = done.and_then(|()| std::fs::rename(&part, path).map_err(|e| failed(&format!(": {e}"))));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
+}
+
 /// everywhere else the window is asked first
 #[cfg(not(any(target_arch = "wasm32", target_os = "macos")))]
 pub fn guard(_unsaved: bool) {}
@@ -189,7 +264,7 @@ mod mac {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use web::{File, address, can_drop, download, dropped, guard, pick};
+pub use web::{File, address, can_drop, download, dropped, english, guard, has_model, model, pick};
 
 #[cfg(target_arch = "wasm32")]
 mod web {
@@ -367,6 +442,54 @@ mod web {
         }
         parts.push(&file);
         web_sys::Url::create_object_url_with_blob(&blob(&parts, mime).ok()?).ok()
+    }
+
+    pub fn english() -> bool {
+        web_sys::window().unwrap().navigator().language().is_none_or(|l| l.starts_with("en"))
+    }
+
+    /// a browser only tells that later
+    pub fn has_model(_: Choice) -> bool {
+        false
+    }
+
+    /// gets a model for speech. the browser keeps it for the next time.
+    pub async fn model(tick: &Tick, c: Choice) -> Result<web_sys::Blob, Fail> {
+        let store = async {
+            let open = web_sys::window()?.caches().ok()?.open("snick");
+            JsFuture::from(open).await.ok()?.dyn_into::<web_sys::Cache>().ok()
+        };
+        let store = store.await;
+        let kept = async {
+            let r = JsFuture::from(store.as_ref()?.match_with_str(&c.address())).await.ok()?.dyn_into::<web_sys::Response>().ok()?;
+            JsFuture::from(r.blob().ok()?).await.ok()?.dyn_into::<web_sys::Blob>().ok()
+        };
+        if let Some(b) = kept.await.filter(|b| b.size() == c.size() as f64) {
+            return Ok(b);
+        }
+        let new = fetch(tick, c).await?.ok_or_else(|| Fail::because("could not get the speech model. are you offline?"))?;
+        if let (Some(s), Ok(r)) = (store, web_sys::Response::new_with_opt_blob(Some(&new))) {
+            // if there is no room for it, the next time takes longer
+            let _ = JsFuture::from(s.put_with_str(&c.address(), &r)).await;
+        }
+        Ok(new)
+    }
+
+    async fn fetch(tick: &Tick, c: Choice) -> Result<Option<web_sys::Blob>, Fail> {
+        let get = async {
+            let r: web_sys::Response = JsFuture::from(web_sys::window()?.fetch_with_str(&c.address())).await.ok()?.unchecked_into();
+            r.ok().then(|| r.body())??.get_reader().dyn_into::<web_sys::ReadableStreamDefaultReader>().ok()
+        };
+        let Some(reader) = get.await else { return Ok(None) };
+        let (all, mut size) = (js_sys::Array::new(), 0);
+        loop {
+            let Ok(next) = JsFuture::from(reader.read()).await else { return Ok(None) };
+            let Ok(part) = js_sys::Reflect::get(&next, &"value".into()).and_then(|v| v.dyn_into::<js_sys::Uint8Array>()) else { break };
+            size += part.length() as u64;
+            all.push(&part);
+            tick.at(size as f32 / c.size() as f32).await?;
+        }
+        Ok(blob(&all, "").ok().filter(|_| size == c.size()))
     }
 
     /// asks before the tab is closed while there are unsaved changes

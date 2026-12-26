@@ -263,24 +263,42 @@ pub async fn fit(tick: &Tick, mut clip: Track, rate: u32, channels: usize) -> Re
     Ok(clip)
 }
 
+/// how loud it is, in decibels, every `step` samples
+fn levels(t: &Track, r: Range<usize>, step: usize) -> Vec<f32> {
+    let level = |at: usize| (0..t.channels).map(|c| t.overview(c, at..at + step).rms()).fold(0.0, f32::max);
+    (0..r.len() / step).map(|i| 20.0 * level(r.start + i * step).max(1e-5).log10()).collect()
+}
+
+/// how loud the noise and the voices are
+fn floor_and_voice(level: &[f32]) -> (f32, f32) {
+    let mut sorted = level.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let n = sorted.len();
+    (sorted[n / 12], sorted[n - 1 - n / 12])
+}
+
+/// what a voice in `r` has at least, even if it is a quiet one
+pub fn quiet_voice(t: &Track, r: Range<usize>) -> f32 {
+    let level = levels(t, r, BIN.max(t.rate as usize / 100));
+    if level.is_empty() { -70.0 } else { (floor_and_voice(&level).1 - 25.0).max(-70.0) }
+}
+
 /// the parts of `r` where nobody is talking. what counts as quiet depends on the recording:
 /// it is measured against its own noise and its own voice.
 pub fn pauses(t: &Track, r: Range<usize>) -> Vec<Range<usize>> {
+    pauses_between(t, r, f32::MIN)
+}
+
+/// the same for a part of a recording in which maybe nobody says anything. then all of it is a pause if it is not as loud as `voice`.
+pub fn pauses_between(t: &Track, r: Range<usize>, voice: f32) -> Vec<Range<usize>> {
     let step = BIN.max(t.rate as usize / 100);
-    let n = r.len() / step;
+    let level = levels(t, r.clone(), step);
+    let n = level.len();
     if n < 8 {
         return vec![];
     }
-    let level: Vec<f32> = (0..n)
-        .map(|i| {
-            let at = r.start + i * step;
-            let p = (0..t.channels).map(|c| t.overview(c, at..at + step).rms()).fold(0.0, f32::max);
-            20.0 * p.max(1e-5).log10()
-        })
-        .collect();
-    let mut sorted = level.clone();
-    sorted.sort_by(f32::total_cmp);
-    let (floor, voice) = (sorted[n / 12], sorted[n - 1 - n / 12]);
+    let (floor, loud) = floor_and_voice(&level);
+    let voice = loud.max(voice);
     if voice - floor < 6.0 {
         return vec![];
     }

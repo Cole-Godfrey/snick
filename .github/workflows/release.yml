@@ -69,6 +69,7 @@ jobs:
         with:
           path: out
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --notes-file package/notes.md
+      # only a draft, so i can try the files before everybody gets them
+      - run: gh release create "$GITHUB_REF_NAME" out/* --draft --title "$GITHUB_REF_NAME" --notes-file package/notes.md
         env:
           GH_TOKEN: ${{ github.token }}

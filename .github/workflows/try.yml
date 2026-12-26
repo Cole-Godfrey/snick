@@ -61,6 +61,15 @@ jobs:
           sleep 3
           grim pictures/theme-later.png
           kill $app $sway
+      - &words
+        name: what is said in a video
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p pictures
+          target/release/snick assets/hammer.mp4 -o pictures/words.srt --english | cat
+          cat pictures/words.srt
+          for w in feather hammer Galileo gravity falcon; do grep -iq $w pictures/words.srt; done
       - if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -86,6 +95,7 @@ jobs:
           7z x $env:MESA -omesa -y | Out-Null
           cp mesa/x64/*.dll target/release
           tests/real/windows.ps1 target/release/snick.exe windows
+      - *words
       - if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -100,6 +110,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
       - run: tests/real/mac.sh target/release/snick
+      - *words
       - if: always()
         uses: actions/upload-artifact@v7
         with:

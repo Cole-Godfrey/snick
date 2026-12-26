@@ -8,12 +8,11 @@ use crate::{
     mkv,
     platform::Input,
     tags::Tags,
-    track::{Scene, Track},
+    track::{self, Scene, Track},
 };
 use std::{
     io::{Read, Seek, SeekFrom},
     ops::Range,
-    sync::atomic::{AtomicU32, Ordering},
 };
 use symphonia::core::io::MediaSource;
 
@@ -111,10 +110,9 @@ impl Film {
     pub fn new(input: Input, movie: Movie, len: usize) -> Option<Film> {
         let name = input.name().to_lowercase();
         let ending = ["mov", "m4v"].into_iter().find(|e| name.ends_with(e)).unwrap_or("mp4");
-        static NEXT: AtomicU32 = AtomicU32::new(0);
         Some(Film {
             input,
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            id: track::film(),
             mark: movie.picture_mark()?,
             keys: movie.keys().unwrap_or_default(),
             len,
@@ -131,9 +129,8 @@ impl Film {
         Some(Moment { at: now.at, speed: now.step * rate, left: len as f64 / rate, then: then.map(|s| s.at) })
     }
 
-    /// its sound, with every sample knowing where in the video it belongs
     pub fn marked(&self, t: &Track) -> Track {
-        t.with_scenes([(t.len(), Some(Scene { film: self.id, at: 0.0, step: 1.0 / t.rate as f64 }))])
+        t.marked(self.id)
     }
 
     /// what the picture has to become to go with a track. nothing if it can stay as it is.

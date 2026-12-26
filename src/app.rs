@@ -9,16 +9,19 @@ use crate::{
     encode::{self, Format},
     icons,
     job::{Fail, Job, Tick},
+    listen::{Choice, Listener, News},
     movie::{Bit, Film},
     platform::{self, Input},
     player::Player,
     record::Recorder,
     screen::Screen,
     tags::Tags,
+    text::{Hit, Text},
     theme::{self, Theme},
-    track::Track,
+    track::{self, Track},
     wave::{self, Cache, Look, Spectrum, View},
     widgets::{self as w, clock, font, hint, mono, span},
+    words::{self, Style},
 };
 use egui::{
     Align2, Area, Color32, CornerRadius, CursorIcon, Frame, Id, Key, KeyboardShortcut, Margin, Modifiers, Order, Panel, PointerButton,
@@ -55,6 +58,9 @@ pub enum Act {
     ZoomAll,
     ZoomSelection,
     Spectrum,
+    Words,
+    /// cuts all of them out
+    Ums,
     Theme,
     Help,
     Do(Effect),
@@ -80,6 +86,7 @@ const KEYS: &[(Modifiers, Key, Act)] = &[
     (NONE, Key::L, Act::Loop),
     (NONE, Key::R, Act::Record),
     (NONE, Key::S, Act::Spectrum),
+    (NONE, Key::W, Act::Words),
     (NONE, Key::Escape, Act::Clear),
     (NONE, Key::Plus, Act::ZoomIn),
     (NONE, Key::Equals, Act::ZoomIn),
@@ -117,6 +124,7 @@ pub struct Wanted {
 pub enum To {
     Sound(Format, Arc<Tags>),
     Film(Arc<Film>),
+    Text(Style, String),
 }
 
 impl To {
@@ -124,6 +132,7 @@ impl To {
         match self {
             To::Sound(f, _) => f.ending(),
             To::Film(f) => f.ending,
+            To::Text(s, _) => s.ending(),
         }
     }
 
@@ -138,12 +147,14 @@ impl Wanted {
         match &self.to {
             To::Sound(f, tags) => Ok(vec![Bit::New(encode::encode(tick, &self.track, self.part.clone(), *f, tags).await?)]),
             To::Film(f) => f.with_sound(tick, &self.track.slice(self.part.clone())).await,
+            To::Text(_, text) => Ok(vec![Bit::New(text.clone().into())]),
         }
     }
 
     /// the track, unless only a part of it was saved
     fn whole(self) -> Option<Track> {
-        (self.part == (0..self.track.len())).then_some(self.track)
+        let all = self.part == (0..self.track.len()) && !matches!(self.to, To::Text(..));
+        all.then_some(self.track)
     }
 }
 
@@ -217,6 +228,8 @@ enum Kind {
     Wav,
     Flac,
     Opus,
+    /// what is said
+    Text,
 }
 
 struct Export {
@@ -227,6 +240,7 @@ struct Export {
     kind: Kind,
     kbps: u32,
     bits: u32,
+    style: Style,
     only_sel: bool,
 }
 
@@ -243,6 +257,9 @@ pub struct App {
     rec: Option<Recorder>,
     pub screen: Option<Screen>,
     picture_width: f32,
+    pub text: Text,
+    /// writes the words down
+    listener: Option<Listener>,
     job: Option<Job<Msg>>,
     /// the job writes a file
     saving: bool,
@@ -292,6 +309,8 @@ impl App {
             rec: None,
             screen: None,
             picture_width: 640.0,
+            text: Text::default(),
+            listener: None,
             job: None,
             saving: false,
             picks: mpsc::channel(),
@@ -314,7 +333,16 @@ impl App {
                 voice: 0.0,
                 treble: 0.0,
             },
-            export: Export { open: false, fresh: false, name: String::new(), kind: Kind::Mp3, kbps: 192, bits: 16, only_sel: false },
+            export: Export {
+                open: false,
+                fresh: false,
+                name: String::new(),
+                kind: Kind::Mp3,
+                kbps: 192,
+                bits: 16,
+                style: Style::Srt,
+                only_sel: false,
+            },
             anchor: None,
             before: (None, 0),
             spectrum: false,
@@ -332,6 +360,10 @@ impl App {
 
     /// brings back the colours that were picked last time
     pub fn restore(&mut self, ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) {
+        if let Some(model) = storage.and_then(|s| s.get_string("model")) {
+            let all = [true, false].map(|english| [true, false].map(|careful| Choice { english, careful }));
+            self.text.choice = all.into_iter().flatten().find(|c| c.name() == model).unwrap_or(self.text.choice);
+        }
         self.theme = match storage.and_then(|s| s.get_string("colours")).as_deref() {
             Some("dark") => theme::DARK,
             Some("light") => theme::LIGHT,
@@ -347,7 +379,7 @@ impl App {
             let (data, movie, tick) = input.open(tick).await?;
             let (track, movie, picture) = decode::open(&tick, data, movie, &name).await?;
             let film = movie.and_then(|m| Film::new(input, m, track.len())).map(Arc::new);
-            let track = film.as_ref().map_or_else(|| track.clone(), |f| f.marked(&track));
+            let track = film.as_ref().map_or_else(|| track.marked(track::film()), |f| f.marked(&track));
             let note = match &film {
                 None if picture => "i can only take the sound from this video",
                 Some(f) if f.no_sound(&track) => "this video has no sound, but you can cut it",
@@ -381,6 +413,27 @@ impl App {
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
+        if let Some(l) = &mut self.listener {
+            let done = l.job.poll();
+            for n in l.news.try_iter() {
+                match (n, &mut self.doc) {
+                    (News::Ready, _) => l.ready = true,
+                    (News::Heard(parts), Some(d)) => {
+                        parts.into_iter().for_each(|p| d.script.add(p));
+                        d.script_version += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = done {
+                self.listener = None;
+                match end {
+                    Err(Fail::Because(why)) => self.say(why, true),
+                    Ok(()) if self.doc.as_ref().is_some_and(|d| d.script.is_empty()) => self.say("i heard no words in this", false),
+                    _ => {}
+                }
+            }
+        }
         if let Some(result) = self.job.as_ref().and_then(Job::poll) {
             self.job = None;
             self.finish(ctx, result);
@@ -475,6 +528,7 @@ impl App {
 
     fn show_new(&mut self, ctx: &egui::Context, New { name, track, film, note, recorded }: New) {
         self.stop();
+        self.listener = None;
         if !note.is_empty() {
             self.say(note, false);
         }
@@ -629,6 +683,15 @@ impl App {
                 d.edit("delete", d.track.remove(r.clone()), None, r.start);
                 self.stop();
             }
+            Act::Ums if free => {
+                let cuts = words::ums(&d.script.on(&d.track), d.track.len());
+                let gone = |to: usize| cuts.iter().map(|c| c.end.min(to).saturating_sub(c.start)).sum::<usize>();
+                let (before, cursor) = (d.track.seconds(), d.cursor - gone(d.cursor));
+                d.edit("cut out the ums", d.track.remove_all(&cuts), None, cursor);
+                let gone = before - d.track.seconds();
+                self.say(format!("{} shorter", span(gone)), false);
+                self.stop();
+            }
             Act::Keep if free => {
                 let Some(r) = d.sel.clone() else { return };
                 d.edit("keep only this", d.track.slice(r), None, 0);
@@ -644,6 +707,7 @@ impl App {
             }
             Act::ZoomIn | Act::ZoomOut | Act::ZoomAll | Act::ZoomSelection => self.zoom(ctx, a),
             Act::Spectrum => self.spectrum = !self.spectrum,
+            Act::Words => self.text.open = !self.text.open,
             _ => {}
         }
     }
@@ -716,16 +780,22 @@ impl App {
     }
 
     pub fn recorded(&mut self, ctx: &egui::Context, s: Source) {
-        self.arrive(ctx, New { name: "recording".into(), track: Track::from_source(s), film: None, note: "", recorded: true });
+        self.arrive(
+            ctx,
+            New { name: "recording".into(), track: Track::from_source(s).marked(track::film()), film: None, note: "", recorded: true },
+        );
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     fn save(&mut self, ctx: &egui::Context) {
         let Some(d) = &self.doc else { return };
         let x = &self.export;
-        let film = d.film.clone().filter(|_| x.kind == Kind::Film);
         let part = if x.only_sel { d.target() } else { 0..d.track.len() };
-        let to = film.map_or_else(|| To::Sound(self.format(), d.tags.clone()), To::Film);
+        let to = match (x.kind, &d.film) {
+            (Kind::Film, Some(f)) => To::Film(f.clone()),
+            (Kind::Text, _) => To::Text(x.style, x.style.write(&d.script.on(&d.track.slice(part.clone())), d.track.rate)),
+            _ => To::Sound(self.format(), d.tags.clone()),
+        };
         let what = Wanted { track: d.track.clone(), part, to };
         let name = if x.name.trim().is_empty() { "sound".into() } else { x.name.trim().replace(['/', '\\', ':'], "-") };
         self.export.open = false;
@@ -741,6 +811,7 @@ impl App {
                 let mime = match &what.to {
                     To::Sound(f, _) => f.mime(),
                     To::Film(f) => f.mime(),
+                    To::Text(..) => "text/plain",
                 };
                 platform::download(&tick.part(0.9, 1.0), &shown, mime, what.to.from(), bits).await?;
                 Ok(Msg::Saved(shown, what.whole()))
@@ -752,7 +823,7 @@ impl App {
     fn format(&self) -> Format {
         let x = &self.export;
         match x.kind {
-            Kind::Mp3 | Kind::Film => Format::Mp3 { kbps: x.kbps.max(96) },
+            Kind::Mp3 | Kind::Film | Kind::Text => Format::Mp3 { kbps: x.kbps.max(96) },
             Kind::M4a => Format::M4a { kbps: x.kbps.clamp(96, 256) },
             Kind::Wav => Format::Wav { bits: x.bits },
             Kind::Flac => Format::Flac { bits: x.bits.min(24) },
@@ -848,18 +919,24 @@ impl App {
             let room = ui.available_size();
             if room.y > 240.0 {
                 self.follow_picture(&ctx);
+                let shape = self.screen.as_ref().and_then(Screen::shape);
+                let words = self.text.open;
+                if shape.is_some() || words {
+                    let most = shape.filter(|_| !words).map_or(f32::MAX, |s| (room.x - 24.0) / s + 14.0).min(room.y - 120.0);
+                    Panel::top(if words { "words" } else { "picture" })
+                        .resizable(true)
+                        .default_size((room.y * if words { 0.6 } else { 0.54 }).min(most))
+                        .size_range(60f32.min(most)..=most)
+                        .frame(bar(t.bg))
+                        .show_separator_line(false)
+                        .show(ui, |ui| self.stage(ui, shape));
+                }
             }
-            if let Some(shape) = self.screen.as_ref().and_then(Screen::shape).filter(|_| room.y > 240.0) {
-                let most = (room.y - 120.0).min((room.x - 24.0) / shape + 14.0);
-                Panel::top("picture")
-                    .resizable(true)
-                    .default_size((room.y * 0.54).min(most))
-                    .size_range(60f32.min(most)..=most)
-                    .frame(bar(t.bg))
-                    .show_separator_line(false)
-                    .show(ui, |ui| self.picture(ui, shape));
+            if room.y <= 240.0 && self.text.open {
+                Frame::new().inner_margin(Margin::symmetric(12, 0)).show(ui, |ui| self.words(ui));
+            } else {
+                self.wave(ui);
             }
-            self.wave(ui);
         } else {
             self.welcome(ui);
         }
@@ -940,6 +1017,7 @@ impl App {
         let (t, format) = (self.theme, self.format());
         let Some(d) = &self.doc else { return };
         let (track, sel, film) = (d.track.clone(), d.sel.clone(), d.film.clone());
+        let written = !d.script.is_empty();
         let x = &mut self.export;
         let mut open = x.open;
         let mut go = false;
@@ -964,8 +1042,9 @@ impl App {
                 (Kind::Wav, "wav"),
                 (Kind::Flac, "flac"),
                 (Kind::Opus, "opus"),
+                (Kind::Text, "text"),
             ];
-            w::choose(ui, &t, &mut x.kind, &kinds[film.is_none() as usize..]);
+            w::choose(ui, &t, &mut x.kind, &kinds[film.is_none() as usize..kinds.len() - !written as usize]);
             match x.kind {
                 Kind::Film => false,
                 Kind::M4a => {
@@ -985,6 +1064,10 @@ impl App {
                     x.bits = x.bits.min(24);
                     w::choose(ui, &t, &mut x.bits, &[(16, "16 bit"), (24, "24 bit")])
                 }
+                Kind::Text => {
+                    let all = [(Style::Srt, "subtitles, srt"), (Style::Vtt, "vtt"), (Style::Plain, "plain text")];
+                    w::choose(ui, &t, &mut x.style, &all)
+                }
             };
             let film = film.filter(|_| x.kind == Kind::Film);
             if let Some(s) = &sel {
@@ -992,7 +1075,7 @@ impl App {
             }
             let part = sel.filter(|_| x.only_sel).unwrap_or(0..track.len());
             let peak = (0..track.channels).map(|c| track.overview(c, part.clone())).map(|b| b.hi.max(-b.lo)).fold(0.0, f32::max);
-            if peak > 1.001 && format != (Format::Wav { bits: 32 }) {
+            if peak > 1.001 && x.kind != Kind::Text && format != (Format::Wav { bits: 32 }) {
                 ui.label(RichText::new("this is too loud and will crackle. loudness fixes that.").size(12.5).color(t.accent));
             }
             let mut empty = false;
@@ -1021,7 +1104,9 @@ impl App {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(!empty, |ui| go = w::button(ui, &t, icons::DOWNLOAD_SIMPLE, "save", true).clicked() || enter(ui));
-                ui.label(RichText::new(format!("about {size}")).size(12.5).color(t.faint));
+                if x.kind != Kind::Text {
+                    ui.label(RichText::new(format!("about {size}")).size(12.5).color(t.faint));
+                }
             });
         });
         x.open = open;
@@ -1142,6 +1227,11 @@ impl App {
                         apply_row(ui, &t, everything, true).map(|l| (Effect::Clean { amount: s.clean }, l))
                     },
                 );
+                let r = w::tool(ui, &t, icons::CHAT_TEXT, "words", self.text.open, true);
+                if hint(r, &t, "write down what is said, and cut by deleting words", "W").clicked() {
+                    act = Some(Act::Words);
+                }
+                line(ui, &t);
                 let cuts = &self.cuts.3;
                 let saved = cuts.iter().map(Range::len).sum::<usize>() as f64 / d.track.rate as f64;
                 group(
@@ -1299,11 +1389,67 @@ impl App {
         }
     }
 
-    fn picture(&mut self, ui: &mut Ui, shape: f32) {
-        let (t, ctx) = (self.theme, ui.ctx().clone());
+    /// the picture, the words, or both
+    fn stage(&mut self, ui: &mut Ui, shape: Option<f32>) {
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
+        // the edge below can be moved
+        let grip = Rect::from_center_size(pos2(full.center().x, full.bottom() - 6.0), vec2(34.0, 3.0));
+        ui.painter().rect_filled(grip, 2.0, self.theme.line);
         let room = Rect::from_min_max(full.min, full.max - vec2(0.0, 14.0));
+        let (mut left, mut right) = (room, room);
+        let wide = room.width() > 600.0;
+        let asks = self.doc.as_ref().is_some_and(|d| self.text.asks(d, self.listener.as_ref()));
+        if let Some(shape) = shape.filter(|_| wide || !self.text.open || !asks) {
+            if self.text.open && wide {
+                left.max.x = left.left() + (room.height() * shape).min(room.width() * 0.5);
+                right.min.x = left.right() + 12.0;
+            } else if self.text.open {
+                left.max.y = left.top() + (room.width() / shape).min(room.height() * 0.45);
+                right.min.y = left.bottom() + 10.0;
+            }
+            self.picture(ui, left, shape);
+        }
+        if self.text.open {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| self.words(ui));
+        }
+    }
+
+    fn words(&mut self, ui: &mut Ui) {
+        let at = self.player.position().filter(|_| !self.preview);
+        let Some(d) = &mut self.doc else { return };
+        let was = (d.sel.clone(), d.cursor);
+        match self.text.show(ui, &self.theme, d, at, self.listener.as_ref()) {
+            Some(Hit::Listen) => self.listener = Some(Listener::start(ui.ctx(), d.track.clone(), d.target(), self.text.choice)),
+            Some(Hit::Stop) => self.listener = None,
+            Some(Hit::Close) => self.text.open = false,
+            Some(Hit::Delete) => return self.act(ui.ctx(), Act::Delete),
+            Some(Hit::Ums) => return self.act(ui.ctx(), Act::Ums),
+            Some(Hit::Go(s)) => {
+                (d.sel, d.cursor) = (None, s);
+                if at.is_some() {
+                    self.play_from(s);
+                }
+            }
+            None => {}
+        }
+        // the waveform goes along if that is not on it
+        let width = self.width;
+        if let Some(d) = self.doc.as_mut().filter(|d| (d.sel.clone(), d.cursor) != was)
+            && let Some(v) = &mut d.view
+        {
+            let r = d.sel.clone().unwrap_or(d.cursor..d.cursor);
+            let (a, b, span) = (r.start as f64, r.end as f64, v.span(width));
+            if a < v.start || b > v.start + span {
+                v.start = if b - a > span * 0.9 { a - span * 0.05 } else { (a + b - span) / 2.0 };
+                v.keep_inside(d.track.len(), width);
+                d.flight = None;
+            }
+        }
+    }
+
+    fn picture(&mut self, ui: &mut Ui, room: Rect, shape: f32) {
+        let (t, ctx) = (self.theme, ui.ctx().clone());
         let size = vec2(room.width().min(room.height() * shape), room.height().min(room.width() / shape));
         let r = Rect::from_center_size(room.center(), size);
         self.picture_width = size.x;
@@ -1318,8 +1464,6 @@ impl App {
                 p.rect_filled(r, round, t.panel);
             }
         }
-        // the edge below can be moved
-        p.rect_filled(Rect::from_center_size(pos2(full.center().x, full.bottom() - 6.0), vec2(34.0, 3.0)), 2.0, t.line);
         let b = ui.interact(r, ui.scope_id().with("picture"), Sense::click());
         b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "picture"));
         if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -1507,7 +1651,7 @@ impl App {
                 }
             }
         });
-        if let Some(s) = sel.filter(|_| self.anchor.is_none() && self.job.is_none() && self.tool.is_none()) {
+        if let Some(s) = sel.filter(|_| self.anchor.is_none() && !self.text.selecting() && self.job.is_none() && self.tool.is_none()) {
             let (a, b) = (v.x(r, s.start as f64).max(r.left()), v.x(r, s.end as f64).min(r.right()));
             if b > a {
                 hit = hit.or(self.bubble(
@@ -1859,6 +2003,7 @@ impl eframe::App for App {
             false => "light",
         };
         storage.set_string("colours", colours.into());
+        storage.set_string("model", self.text.choice.name().into());
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1941,6 +2086,7 @@ fn help(ui: &mut Ui, t: &Theme) {
         ("+  -  0", "zoom in, out, all"),
         ("Z", "zoom to the selection"),
         ("S", "spectrum"),
+        ("W", "write down what is said"),
         ("arrows", "move the cursor"),
     ]
     .iter()

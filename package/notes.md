@@ -1,11 +1,8 @@
-it edits videos now, from mp4, mov, mkv and webm files. when you cut the sound, the picture is cut along with it and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before. you see the picture while you work.
+it can write down what's said now, and when you delete words from that text they're gone from the sound. if it's a video, they're gone from the picture too. the text can also be saved, as subtitles (srt or vtt) or plain.
 
-also new:
+this is done by [whisper](https://github.com/openai/whisper), a speech model by openai. it runs on your computer, in the browser too. the first time, snick gets the model from hugging face (60 mb, or 190 mb for the more exact one). after that, an hour of talking takes about a minute on my mac.
 
-- it works from a terminal without a window, for example `snick talk.mp4 -o short.mp4 --clean --pauses`
-- it saves m4a too, and mp3, m4a and flac files keep their title, artist and cover
-- it opens he-aac and surround sound, and in the browser videos of several gigabytes
-- file dialogs don't freeze the window on linux any more, and an unsaved recording can't get lost by accident
+it works from a terminal as well, for example `snick talk.mp4 -o talk.srt --english`.
 
 | | |
 | --- | --- |

@@ -5,21 +5,28 @@ use crate::{
     effects::{self, Effect},
     encode::{self, Format},
     job::{Fail, Tick, wait},
+    listen::{self, Choice, News},
     movie::{Bit, Film},
     platform::{self, Input},
+    track::{self, Track},
+    words::{self, Script, Style},
 };
 use std::{ffi::OsString, path::PathBuf};
 
 const HELP: &str = "\
 snick [file]             opens the window
 snick file -o new ...    works without one. the ending of the new file says what it becomes: mp3, m4a, wav,
-                         flac or opus. a video can stay one, then the picture is cut along with the sound
+                         flac or opus. a video can stay one, then the picture is cut along with the sound.
+                         srt, vtt and txt write down what is said, as subtitles or as plain text
 
   --keep 0:10-1:30       only this part. can be given more than once
+  --ums                  cuts out every um and uh it hears
   --clean                takes hiss, hum and traffic out of speech
   --pauses [seconds]     makes every pause at most this long, 0.4 if you give no number
   --speed 1.5            leaves the pitch as it is
   --loudness [lufs]      -16 if you give no number, that suits podcasts
+  --english              for --ums, srt, vtt and txt: understands only english, but better
+  --careful              for the same: gets more words right, but takes four times as long
   --force                writes over a file that is there already
 ";
 
@@ -28,10 +35,12 @@ struct Wish {
     to: PathBuf,
     force: bool,
     keep: Vec<(f64, f64)>,
+    ums: bool,
     clean: bool,
     pauses: Option<f32>,
     speed: Option<f32>,
     loudness: Option<f32>,
+    choice: Choice,
 }
 
 /// nothing if the window should open
@@ -53,10 +62,12 @@ fn read(args: &[OsString], text: &[&str]) -> Result<Wish, String> {
         to: PathBuf::new(),
         force: false,
         keep: vec![],
+        ums: false,
         clean: false,
         pauses: None,
         speed: None,
         loudness: None,
+        choice: Choice { english: false, careful: false },
     };
     let mut i = 0;
     while i < args.len() {
@@ -67,6 +78,9 @@ fn read(args: &[OsString], text: &[&str]) -> Result<Wish, String> {
             "-o" if i + 1 < args.len() => (to, used) = (Some(PathBuf::from(&args[i + 1])), 2),
             "--force" => w.force = true,
             "--clean" => w.clean = true,
+            "--ums" => w.ums = true,
+            "--english" => w.choice.english = true,
+            "--careful" => w.choice.careful = true,
             "--keep" => {
                 w.keep.push(span(next).ok_or("--keep needs two times, like 0:10-1:30")?);
                 used = 2;
@@ -96,9 +110,23 @@ fn span(s: &str) -> Option<(f64, f64)> {
     (a < b).then_some((a, b))
 }
 
+fn say(what: &str) {
+    eprintln!("{what}");
+}
+
+fn listen(tick: &Tick, t: &Track, c: Choice, script: &mut Script) -> Result<(), Fail> {
+    if !platform::has_model(c) {
+        say(&format!("getting a speech model from hugging face, {} mb", c.size() / 1_000_000));
+    }
+    let mut tell = |n| match n {
+        News::Ready => say("listening"),
+        News::Heard(parts) => parts.into_iter().for_each(|p| script.add(p)),
+    };
+    wait(listen::run(tick, t, 0..t.len(), c, &mut tell))
+}
+
 fn work(w: Wish) -> Result<String, Fail> {
     let tick = Tick::quiet();
-    let say = |what: &str| eprintln!("{what}");
     let (from, to) = (w.from.display(), w.to.display());
     if w.to.exists() && !w.force {
         return Err(Fail::because(format!("{to} is there already. --force writes over it")));
@@ -115,22 +143,21 @@ fn work(w: Wish) -> Result<String, Fail> {
         "wav" => Some(Format::Wav { bits: 16 }),
         "flac" => Some(Format::Flac { bits: 24 }),
         "opus" => Some(Format::Opus { kbps: 128 }),
-        "mp4" | "mov" | "m4v" => None,
-        _ => return Err(Fail::because(format!("{to} has to end in mp3, m4a, wav, flac, opus, mp4 or mov"))),
+        "mp4" | "mov" | "m4v" | "srt" | "vtt" | "txt" => None,
+        _ => return Err(Fail::because(format!("{to} has to end in mp3, m4a, wav, flac, opus, mp4, mov, srt, vtt or txt"))),
     };
-    if format.is_some() && film.as_ref().is_some_and(|f| f.no_sound(&t)) {
+    let text = Style::from_ending(&ending);
+    if (format.is_some() || text.is_some()) && film.as_ref().is_some_and(|f| f.no_sound(&t)) {
         return Err(Fail::because(format!("there is no sound in {from}")));
     }
-    let film = match film.filter(|_| format.is_none()) {
+    let film = match film.filter(|_| format.is_none() && text.is_none()) {
         Some(f) if f.ending != ending => {
             return Err(Fail::because(format!("the picture is copied as it is, so the new file has to end in .{}", f.ending)));
         }
-        None if format.is_none() => return Err(Fail::because(format!("{from} has no picture that could go into {to}"))),
+        None if format.is_none() && text.is_none() => return Err(Fail::because(format!("{from} has no picture that could go into {to}"))),
         f => f,
     };
-    if let Some(f) = &film {
-        t = f.marked(&t);
-    }
+    t = film.as_ref().map_or_else(|| t.marked(track::film()), |f| f.marked(&t));
 
     let tags = t.sources().next().map(|s| s.tags.clone()).unwrap_or_default();
     let before = t.seconds();
@@ -141,6 +168,13 @@ fn work(w: Wish) -> Result<String, Fail> {
         for (a, b) in &w.keep {
             t = t.replace(t.len()..t.len(), &all.slice(at(*a)..at(*b)));
         }
+    }
+    let mut script = Script::default();
+    if w.ums && !t.is_empty() {
+        listen(&tick, &t, w.choice, &mut script)?;
+        let said = script.on(&t);
+        say(&format!("cutting out {} ums", said.iter().filter(|w| w.um).count()));
+        t = t.remove_all(&words::ums(&said, t.len()));
     }
     let steps = [
         (w.clean.then_some(Effect::Clean { amount: 1.0 }), "cleaning the voice"),
@@ -158,13 +192,29 @@ fn work(w: Wish) -> Result<String, Fail> {
         return Err(Fail::because("nothing would be left"));
     }
 
-    say("writing");
+    if text.is_none() {
+        say("writing");
+    }
+    let mut count = 0;
     let bits = match (&film, format) {
         (Some(f), _) => wait(f.with_sound(&tick, &t))?,
         (None, Some(f)) => vec![Bit::New(wait(encode::encode(&tick, &t, 0..t.len(), f, &tags))?)],
-        (None, None) => unreachable!(),
+        (None, None) => {
+            if !w.ums {
+                listen(&tick, &t, w.choice, &mut script)?;
+            }
+            let said = script.on(&t);
+            if said.is_empty() {
+                return Err(Fail::because(format!("i heard no words in {from}")));
+            }
+            count = said.len();
+            vec![Bit::New(text.unwrap_or(Style::Plain).write(&said, t.rate).into())]
+        }
     };
     platform::write(&w.to, film.as_ref().map(Film::input), &bits).map_err(|e| Fail::because(format!("could not write {to}: {e}")))?;
+    if text.is_some() {
+        return Ok(format!("{to} has {count} word{}", if count == 1 { "" } else { "s" }));
+    }
     let clock = |s: f64| format!("{}:{:04.1}", (s / 60.0) as u64, s % 60.0);
     Ok(format!("{to} is {} long, {from} was {}", clock(t.seconds()), clock(before)))
 }

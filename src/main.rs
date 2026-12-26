@@ -76,6 +76,9 @@ fn start(samples: u16, file: Option<std::ffi::OsString>) -> eframe::Result {
 #[cfg(target_arch = "wasm32")]
 fn main() {
     use wasm_bindgen::JsCast;
+    if web_sys::window().is_none() {
+        return snick::helpers::work();
+    }
     // eframe already writes the details to the console
     std::panic::set_hook(Box::new(|_| page(Some("something broke, sorry. reload the page to start again."))));
     wasm_bindgen_futures::spawn_local(async {

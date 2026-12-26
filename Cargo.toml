@@ -16,6 +16,7 @@ ebur128 = "0.1.11"
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "persistence"] }
 egui = "0.38.1"
 flacenc = { version = "0.5.1", default-features = false }
+matrixmultiply = "0.3.11"
 nnnoiseless = { version = "0.5.2", default-features = false }
 opus-rs = "0.1.42"
 ruaac = { version = "0.2", features = ["he-aac"] }
@@ -44,6 +45,7 @@ js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
+    "AddEventListenerOptions",
     "AudioBuffer",
     "AudioBufferSourceNode",
     "AudioContext",
@@ -53,12 +55,16 @@ web-sys = { version = "0.3", features = [
     "AudioScheduledSourceNode",
     "Blob",
     "BlobPropertyBag",
+    "Cache",
+    "CacheStorage",
     "CanvasRenderingContext2d",
+    "DedicatedWorkerGlobalScope",
     "Document",
     "Element",
     "Event",
     "File",
     "FileList",
+    "FileReaderSync",
     "HtmlAnchorElement",
     "HtmlCanvasElement",
     "HtmlElement",
@@ -71,11 +77,19 @@ web-sys = { version = "0.3", features = [
     "MediaStreamAudioSourceNode",
     "MediaStreamConstraints",
     "MediaStreamTrack",
+    "MessageChannel",
+    "MessageEvent",
+    "MessagePort",
     "Navigator",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
     "Response",
     "ScriptProcessorNode",
     "Url",
     "Window",
+    "Worker",
+    "WorkerOptions",
+    "WorkerType",
 ] }
 
 [build-dependencies]
