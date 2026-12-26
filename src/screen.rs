@@ -67,7 +67,7 @@ mod native {
     impl Screen {
         pub fn new(ctx: &egui::Context, film: &Film) -> Option<Screen> {
             let reel = film.reel.clone()?;
-            let mut file = film.input().open().ok()?;
+            let mut file = film.input().data().ok()?;
             let shared = Arc::<Shared>::default();
             let (ctx, theirs, list) = (ctx.clone(), shared.clone(), reel.clone());
             std::thread::spawn(move || {
@@ -399,9 +399,9 @@ mod native {
         fn open(name: &str) -> (Screen, egui::Context) {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/odd").join(name);
             let input = Input::Path(path);
-            let (t, movie) = job::wait(decode::open(&job::Tick::quiet(), input.open().unwrap(), name)).unwrap();
+            let (t, movie, _) = job::wait(decode::open(&job::Tick::quiet(), input.data().unwrap(), None, name)).unwrap();
             let ctx = egui::Context::default();
-            let film = Film::new(input, &movie.unwrap(), t.len()).unwrap();
+            let film = Film::new(input, movie.unwrap(), t.len()).unwrap();
             (Screen::new(&ctx, &film).unwrap(), ctx)
         }
 
@@ -427,7 +427,7 @@ mod native {
 
         #[test]
         fn the_right_frame_comes_up() {
-            for name in ["numbers.mp4", "numbers.mov"] {
+            for name in ["numbers.mp4", "numbers.mov", "numbers.mkv", "parts.mp4"] {
                 let (mut s, ctx) = open(name);
                 assert!((s.shape().unwrap() - 1.8).abs() < 0.01);
                 let still = |at: f64| Moment { at, speed: 1.0, left: 1.0, then: None };
@@ -465,8 +465,9 @@ mod native {
                         b[at] = (seed >> 3) as u8;
                     }
                     let input = Input::Bytes(name.into(), b.into());
-                    let Some(movie) = crate::movie::Movie::read(&mut *input.open().unwrap()) else { continue };
-                    let Some(film) = Film::new(input, &movie, 1) else { continue };
+                    let mut data = input.data().unwrap();
+                    let Some(movie) = job::wait(crate::movie::Movie::read(&job::Tick::quiet(), &mut *data)).unwrap() else { continue };
+                    let Some(film) = Film::new(input, movie, 1) else { continue };
                     let ctx = egui::Context::default();
                     let Some(mut s) = Screen::new(&ctx, &film) else { continue };
                     let since = Instant::now();
@@ -560,7 +561,7 @@ mod web {
     impl Screen {
         pub fn new(ctx: &egui::Context, film: &Film) -> Option<Screen> {
             let page = web_sys::window()?.document()?;
-            let url = platform::address(film.input(), film.mime())?;
+            let url = platform::address(film.front(), film.input(), film.mime())?;
             let (fresh, broken) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(false)));
             let heard = |flag: &Rc<Cell<bool>>| {
                 let (flag, ctx) = (flag.clone(), ctx.clone());

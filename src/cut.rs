@@ -204,20 +204,10 @@ impl Cut {
 
     /// everything about it that `old` says about the picture as it was
     pub fn stbl(&self, old: &[u8], places: &[u64], long: bool) -> Option<Vec<u8>> {
-        let table = |name, rows: Vec<[u32; 2]>| {
-            let mut short: Vec<[u32; 2]> = vec![];
-            for r in rows {
-                match short.last_mut() {
-                    Some(s) if s[1] == r[1] => s[0] += r[0],
-                    _ => short.push(r),
-                }
-            }
-            atom(name, &[&be(&[0, short.len() as u32]), &be(short.as_flattened())])
-        };
         let f = &self.frames;
         let until = f.iter().skip(1).map(|f| f.1).chain([self.end.max(f.last()?.1 + 1)]);
-        let steps = f.iter().zip(until).map(|(f, t)| [1, (t - f.1) as u32]).collect();
-        let later: Vec<[u32; 2]> = f.iter().map(|f| [1, (f.2 - f.1) as u32]).collect();
+        let steps = f.iter().zip(until).map(|(f, t)| (t - f.1) as u32);
+        let later = f.iter().map(|f| (f.2 - f.1) as u32);
         let sizes: Vec<u32> = f.iter().map(|f| f.0.size() as u32).collect();
         let mut runs: Vec<[u32; 3]> = vec![];
         for (&n, k) in self.groups.iter().zip(1..) {
@@ -226,9 +216,9 @@ impl Cut {
             }
         }
         let mut all = atom(b"stsd", &[find(old, &[b"stsd"])?]);
-        all.extend(table(b"stts", steps));
-        if later.iter().any(|l| l[1] > 0) {
-            all.extend(table(b"ctts", later));
+        all.extend(times(b"stts", steps));
+        if later.clone().any(|l| l > 0) {
+            all.extend(times(b"ctts", later));
         }
         if let Some(k) = &self.keys {
             all.extend(atom(b"stss", &[&be(&[0, k.len() as u32]), &be(k)]));
@@ -238,6 +228,18 @@ impl Cut {
         all.extend(offsets(places, long));
         Some(atom(b"stbl", &[&all]))
     }
+}
+
+/// one number for each frame, where the same ones in a row are written only once
+pub fn times(name: &[u8; 4], all: impl Iterator<Item = u32>) -> Vec<u8> {
+    let mut rows: Vec<[u32; 2]> = vec![];
+    for n in all {
+        match rows.last_mut() {
+            Some(r) if r[1] == n => r[0] += 1,
+            _ => rows.push([1, n]),
+        }
+    }
+    atom(name, &[&be(&[0, rows.len() as u32]), &be(rows.as_flattened())])
 }
 
 /// when the key frames are shown, in steps of the track

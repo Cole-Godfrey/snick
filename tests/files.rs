@@ -30,7 +30,7 @@ fn song(rate: u32, channels: usize) -> Track {
 }
 
 fn open(bytes: Vec<u8>, name: &str) -> Result<Track, Fail> {
-    wait(decode::open(&Tick::quiet(), Box::new(Cursor::new(bytes)), name)).map(|(t, _)| t)
+    wait(decode::open(&Tick::quiet(), Box::new(Cursor::new(bytes)), None, name)).map(|(t, ..)| t)
 }
 
 /// how much stronger the sound is than the difference, in decibels
@@ -171,12 +171,17 @@ fn new_sound_goes_back_into_a_video() {
         ("film.mp4", &include_bytes!("odd/film.mp4")[..]),
         ("trimmed.mov", include_bytes!("odd/trimmed.mov")),
         ("gaps.mp4", include_bytes!("odd/gaps.mp4")),
+        ("numbers.mkv", include_bytes!("odd/numbers.mkv")),
+        ("parts.mp4", include_bytes!("odd/parts.mp4")),
+        // these two are from chrome
+        ("recorded.webm", include_bytes!("odd/recorded.webm")),
+        ("recorded.mp4", include_bytes!("odd/recorded.mp4")),
     ] {
         let path = folder.join(name);
         std::fs::write(&path, bytes).unwrap();
         let input = Input::Path(path.clone());
-        let (t, movie) = wait(decode::open(&Tick::quiet(), input.open().unwrap(), name)).unwrap();
-        let film = Film::new(input, &movie.unwrap(), t.len()).unwrap();
+        let (t, movie, _) = wait(decode::open(&Tick::quiet(), input.data().unwrap(), None, name)).unwrap();
+        let film = Film::new(input, movie.unwrap(), t.len()).unwrap();
         let t = film.marked(&t);
         let quiet = wait(apply(&Tick::quiet(), &t, 0..t.len(), Effect::Volume { db: -6.0 })).unwrap().track;
         // the second time it is written over itself
@@ -193,7 +198,8 @@ fn new_sound_goes_back_into_a_video() {
         let bits = wait(film.with_sound(&Tick::quiet(), &cut)).unwrap();
         write(&other, Some(film.input()), &bits).unwrap();
         let back = open(std::fs::read(&other).unwrap(), name).unwrap();
-        assert_eq!(back.len(), cut.len(), "{name}");
+        // some files count in thousandths of a second
+        assert!(back.len().abs_diff(cut.len()) <= t.rate as usize / 1000, "{name}");
         assert!(closeness(&cut, &back) > 15.0, "{name}: {}", closeness(&cut, &back));
         std::fs::remove_file(&other).unwrap();
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);

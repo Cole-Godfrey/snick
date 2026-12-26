@@ -8,8 +8,10 @@ pub mod doc;
 pub mod dsp;
 pub mod effects;
 pub mod encode;
+pub mod fragments;
 pub mod icons;
 pub mod job;
+pub mod mkv;
 pub mod movie;
 #[cfg(any(target_arch = "wasm32", test))]
 pub mod parts;

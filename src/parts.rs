@@ -3,12 +3,11 @@
 
 use crate::{
     job::{Fail, Tick},
-    movie::{Head, Movie},
+    movie::{Movie, Walk},
 };
 use std::{
     io::{self, Read, Seek, SeekFrom},
     ops::Range,
-    sync::Arc,
 };
 use symphonia::core::io::MediaSource;
 
@@ -31,14 +30,8 @@ struct Part {
 pub struct Parts<S> {
     size: u64,
     at: u64,
-    blocks: Arc<Vec<S>>,
-    parts: Arc<Vec<Part>>,
-}
-
-impl<S> Clone for Parts<S> {
-    fn clone(&self) -> Self {
-        Parts { size: self.size, at: 0, blocks: self.blocks.clone(), parts: self.parts.clone() }
-    }
+    blocks: Vec<S>,
+    parts: Vec<Part>,
 }
 
 /// how much is read at once, and how much that nobody needs is still read along
@@ -48,7 +41,7 @@ const GAP: u64 = 4 << 20;
 impl<S: Store> Parts<S> {
     fn new(size: u64, blocks: Vec<S>, mut parts: Vec<Part>) -> Self {
         parts.sort_by_key(|p| p.start);
-        Parts { size, at: 0, blocks: blocks.into(), parts: parts.into() }
+        Parts { size, at: 0, blocks, parts }
     }
 
     pub fn whole(size: u64, data: S) -> Self {
@@ -56,52 +49,56 @@ impl<S: Store> Parts<S> {
     }
 
     /// what it takes to hear a video. nothing if this is something else.
-    pub async fn of_video(tick: &Tick, size: u64, get: impl AsyncFn(Range<u64>) -> Option<S>) -> Result<Option<Self>, Fail> {
-        let (mut blocks, mut parts, mut tops) = (vec![], vec![], vec![]);
-        let mut at = 0;
-        while at < size {
-            let mut b = [0; 16];
-            let n = (size - at).min(16);
-            let Some(first) = get(at..at + n).await else { return Ok(None) };
-            first.copy(0, &mut b[..n as usize]);
-            let Some(head) = Head::read(&b, size - at).filter(|_| tops.len() < 1000) else { return Ok(None) };
-            let brief = [b"mdat", b"free", b"skip", b"wide"].contains(&&head.name);
-            let end = at + if brief { head.size } else { head.len };
-            let Some(data) = get(at..end).await else { return Ok(None) };
-            parts.push(Part { start: at, end, block: blocks.len(), at: 0 });
-            blocks.push(data);
-            tops.push(at);
-            at += head.len;
+    pub async fn of_video(tick: &Tick, size: u64, get: impl AsyncFn(Range<u64>) -> Option<S>) -> Result<Option<(Self, Movie)>, Fail> {
+        let mut it = Parts::new(size, vec![], vec![]);
+        let mut walk = Walk::new(size);
+        let (mut b, mut from) = (vec![], 0);
+        while let Some(n) = walk.go(from, &b) {
+            from = walk.at;
+            let to = (from + BLOCK.max(n as u64)).min(size);
+            let Some(data) = get(from..to).await else { return Ok(None) };
+            b.resize((to - from) as usize, 0);
+            data.copy(0, &mut b);
+            walk.go(from, &b);
+            it.add(data, from, &walk.sound());
+            tick.at(from as f32 / size as f32).await?;
+            if it.full() {
+                return Ok(None);
+            }
         }
-        let mut it = Parts::new(size, blocks, parts);
-        let Some(mut places) = Movie::read(&mut it).and_then(|m| m.sound_places()) else { return Ok(None) };
-        for p in &mut places {
-            // the last one could go on into what comes after the sound
-            p.end = tops.get(tops.partition_point(|t| *t <= p.start)).map_or(p.end, |t| p.end.min(*t));
-        }
-        let all: u64 = places.iter().map(|p| p.end - p.start).sum();
-        let (Some(blocks), Some(parts)) = (Arc::get_mut(&mut it.blocks), Arc::get_mut(&mut it.parts)) else { return Ok(None) };
-        if all > 1 << 30 {
-            return Ok(None);
-        }
+        let Some(movie) = walk.movie().filter(Movie::has_picture) else { return Ok(None) };
+        let Some(places) = movie.sound_places() else { return Ok(None) };
         let mut rest = &places[..];
         while let Some(first) = rest.first() {
             let near = |w: &&[Range<u64>]| w[1].end - first.start <= BLOCK && w[1].start.saturating_sub(w[0].end) < GAP;
             let n = 1 + rest.windows(2).take_while(near).count();
             let (now, later) = rest.split_at(n);
             let Some(data) = get(first.start..now[n - 1].end).await else { return Ok(None) };
-            let mut at = 0;
-            for p in now {
-                parts.push(Part { start: p.start, end: p.end, block: blocks.len(), at });
-                at += (p.end - p.start) as usize;
-            }
-            let of = |p: &Range<u64>| (p.start - first.start) as usize..(p.end - first.start) as usize;
-            blocks.push(data.pick(&now.iter().map(of).collect::<Vec<_>>()));
+            it.add(data, first.start, now);
             tick.at(first.start as f32 / size as f32).await?;
+            if it.full() {
+                return Ok(None);
+            }
             rest = later;
         }
-        parts.sort_by_key(|p| p.start);
-        Ok(Some(it))
+        it.parts.sort_by_key(|p| p.start);
+        Ok(Some((it, movie)))
+    }
+
+    /// keeps some places of the file. `data` is what comes from `from` on.
+    fn add(&mut self, data: S, from: u64, places: &[Range<u64>]) {
+        let mut at = 0;
+        for p in places {
+            self.parts.push(Part { start: p.start, end: p.end, block: self.blocks.len(), at });
+            at += (p.end - p.start) as usize;
+        }
+        let inside = |p: &Range<u64>| (p.start - from) as usize..(p.end - from) as usize;
+        self.blocks.push(data.pick(&places.iter().map(inside).collect::<Vec<_>>()));
+    }
+
+    /// whether there is more sound than a tab could hold
+    fn full(&self) -> bool {
+        self.parts.iter().map(|p| p.end - p.start).sum::<u64>() > 1 << 30
     }
 }
 
@@ -170,14 +167,14 @@ mod tests {
                 *read.borrow_mut() += r.end - r.start;
                 Some(whole[r.start as usize..r.end as usize].to_vec())
             };
-            let Some(parts) = wait(Parts::of_video(&Tick::quiet(), whole.len() as u64, get)).unwrap() else { continue };
+            let Some((parts, movie)) = wait(Parts::of_video(&Tick::quiet(), whole.len() as u64, get)).unwrap() else { continue };
             videos += 1;
-            let sound = |data: Box<dyn MediaSource>| {
-                let (t, movie) = wait(decode::open(&Tick::quiet(), data, name)).unwrap();
-                let samples: Vec<Vec<f32>> = t.render(0..t.len());
-                (samples, movie.unwrap().played())
+            let sound = |data: Box<dyn MediaSource>, movie: Option<Movie>| {
+                let (t, movie, _) = wait(decode::open(&Tick::quiet(), data, movie, name)).unwrap();
+                let (samples, movie) = (t.render(0..t.len()), movie.unwrap());
+                (samples, movie.played(), movie.moov)
             };
-            assert!(sound(Box::new(parts)) == sound(Box::new(io::Cursor::new(whole.clone()))), "{name}");
+            assert!(sound(Box::new(parts), Some(movie)) == sound(Box::new(io::Cursor::new(whole.clone())), None), "{name}");
         }
         assert!(videos >= 5, "{videos}");
     }

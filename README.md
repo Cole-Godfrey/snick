@@ -30,7 +30,7 @@ it's for when audacity is too much and the websites are full of ads. open a file
 - colors show how high the sound is, from red for bass to turquoise for hiss. `s` shows the whole spectrum
 - on [omarchy](https://omarchy.org) it takes the colors of your theme ([eight of them](.github/themes.webp)) and changes along with it
 
-it opens wav, mp3, flac, ogg, opus, m4a, aiff and caf, and the sound of mp4, mov, mkv and webm videos. it saves mp3, m4a, wav, flac, opus and mp4 or mov videos. mp3, m4a and flac files keep their title, artist and cover.
+it opens wav, mp3, flac, ogg, opus, m4a, aiff and caf, and mp4, mov, mkv and webm videos. it saves mp3, m4a, wav, flac and opus, and videos as mp4 or mov. mp3, m4a and flac files keep their title, artist and cover.
 
 ## keys
 
@@ -62,7 +62,7 @@ most frames of a video only say what changed since the one before, so after a cu
 
 this means some of what you cut out is still in there, hidden. if it's something nobody may see, encode the video once more, for example with [handbrake](https://handbrake.fr). some players also change the picture one frame early at a cut.
 
-it can save mp4 and mov. from mkv and webm it only takes the sound. the desktop version doesn't show the picture of av1 and vp9 videos yet, but it cuts them all the same. the browser version only reads the sound into memory, so it can open videos of several gigabytes too.
+mkv and webm files become an mp4 with the same picture when you save them. older formats like vp8 don't fit into one, so there it only takes the sound. the desktop version doesn't show the picture of av1 and vp9 videos yet, but it cuts them all the same. the browser version only reads the sound into memory, so it can open videos of several gigabytes too.
 
 ## how it works
 

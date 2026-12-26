@@ -3,7 +3,9 @@
 use crate::{
     cut::{self, Cut, Part},
     encode::{Aac, aac},
+    fragments,
     job::{Fail, Tick},
+    mkv,
     platform::Input,
     tags::Tags,
     track::{Scene, Track},
@@ -17,13 +19,13 @@ use symphonia::core::io::MediaSource;
 
 /// everything in these files sits in atoms: a length, a name, and something inside, often more atoms
 #[derive(Clone, Copy)]
-struct Atom<'a> {
-    name: [u8; 4],
-    whole: &'a [u8],
-    body: &'a [u8],
+pub struct Atom<'a> {
+    pub name: [u8; 4],
+    pub whole: &'a [u8],
+    pub body: &'a [u8],
 }
 
-fn atoms(mut b: &[u8]) -> impl Iterator<Item = Atom<'_>> {
+pub fn atoms(mut b: &[u8]) -> impl Iterator<Item = Atom<'_>> {
     std::iter::from_fn(move || {
         let (head, size) = match u32_at(b, 0)? {
             0 => (8, b.len()),
@@ -53,7 +55,7 @@ pub fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(*b.get(at..)?.first_chunk()?))
 }
 
-fn u64_at(b: &[u8], at: usize) -> Option<u64> {
+pub fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_be_bytes(*b.get(at..)?.first_chunk()?))
 }
 
@@ -81,8 +83,8 @@ impl Bit {
 /// a video that is open, so that its sound can go back into it
 pub struct Film {
     input: Input,
-    /// the track that was opened, and what the samples of it know the video by
-    sound: u32,
+    movie: Movie,
+    /// what the samples of its sound know it by
     id: u32,
     /// what its picture is known by, and where its key frames are, in seconds
     mark: (usize, u64),
@@ -106,13 +108,12 @@ pub struct Moment {
 }
 
 impl Film {
-    pub fn new(input: Input, movie: &Movie, len: usize) -> Option<Film> {
+    pub fn new(input: Input, movie: Movie, len: usize) -> Option<Film> {
         let name = input.name().to_lowercase();
         let ending = ["mov", "m4v"].into_iter().find(|e| name.ends_with(e)).unwrap_or("mp4");
         static NEXT: AtomicU32 = AtomicU32::new(0);
         Some(Film {
             input,
-            sound: movie.sound,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             mark: movie.picture_mark()?,
             keys: movie.keys().unwrap_or_default(),
@@ -120,6 +121,7 @@ impl Film {
             ending,
             #[cfg(not(target_arch = "wasm32"))]
             reel: movie.reel().map(Into::into),
+            movie,
         })
     }
 
@@ -177,27 +179,40 @@ impl Film {
 
     pub async fn with_sound(&self, tick: &Tick, t: &Track) -> Result<Vec<Bit>, Fail> {
         let sound = aac(tick, t, 0..t.len(), Self::kbps(t.channels)).await?;
-        let mut file = self.input.open().map_err(|e| Fail::because(format!("could not open the video again: {e}")))?;
         let changed = || Fail::because("the video changed since it was opened");
-        let mut movie = Movie::read(&mut *file).filter(|m| m.picture_mark() == Some(self.mark)).ok_or_else(changed)?;
-        movie.sound = self.sound;
+        #[cfg(target_arch = "wasm32")]
+        let movie = &self.movie;
+        // the last time it could have been saved in place of the old one
+        #[cfg(not(target_arch = "wasm32"))]
+        let movie = &{
+            let mut file = self.input.data().map_err(|e| Fail::because(format!("could not open the video again: {e}")))?;
+            let again = Movie::read(&tick.part(1.0, 1.0), &mut *file).await?.filter(|m| m.picture_mark() == Some(self.mark));
+            Movie { sound: self.movie.sound, ..again.ok_or_else(changed)? }
+        };
         let cut = match self.parts(t) {
             Some(parts) => Some(movie.cut(&parts).ok_or_else(|| Fail::because("nothing of the picture is left"))?),
             None => None,
         };
         movie.with_sound(&sound, cut.as_ref()).ok_or_else(changed)
     }
+
+    /// what has to come in front of the file so that every player takes it for an mp4, if it is none
+    pub fn front(&self) -> Option<Vec<u8>> {
+        self.movie.front()
+    }
 }
 
 pub struct Movie {
     /// the atom that says what kind of file this is
-    ftyp: Vec<u8>,
-    /// what is in the one that describes everything else, and where in the file that is
-    moov: Vec<u8>,
-    place: u64,
-    size: u64,
+    pub ftyp: Vec<u8>,
+    /// what is in the one that describes everything else
+    pub moov: Vec<u8>,
+    pub size: u64,
     /// the track that was opened
     pub sound: u32,
+    /// only for an mkv: when it begins, and a smaller one with nothing but its sound
+    pub zero: Option<f64>,
+    pub alone: Vec<Bit>,
 }
 
 struct Trak<'a> {
@@ -271,26 +286,39 @@ type Moved = (Range<u64>, u64);
 /// something odd about the video in it, and in a browser it cannot jump further than two gigabytes.
 struct Sound {
     data: Box<dyn MediaSource>,
-    /// comes first
-    head: Vec<u8>,
-    parts: Vec<Moved>,
+    /// what it is made of, and where that begins
+    bits: Vec<(u64, Bit)>,
     len: u64,
     at: u64,
 }
 
+impl Sound {
+    fn new(data: Box<dyn MediaSource>, bits: Vec<Bit>) -> Sound {
+        let mut len = 0;
+        let place = |b: Bit| {
+            len += b.size();
+            (len - b.size(), b)
+        };
+        let bits = bits.into_iter().map(place).collect();
+        Sound { data, bits, len, at: 0 }
+    }
+}
+
 impl Read for Sound {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = if let Some(b) = usize::try_from(self.at).ok().and_then(|at| self.head.get(at..)).filter(|b| !b.is_empty()) {
-            let n = b.len().min(buf.len());
-            buf[..n].copy_from_slice(&b[..n]);
-            n
-        } else if let Some((old, new)) = self.parts[..self.parts.partition_point(|p| p.1 <= self.at)].last() {
-            let from = old.start + (self.at - new);
-            let n = old.end.saturating_sub(from).min(buf.len() as u64) as usize;
-            self.data.seek(SeekFrom::Start(from))?;
-            self.data.read(&mut buf[..n])?
-        } else {
-            0
+        let Some((begin, bit)) = self.bits[..self.bits.partition_point(|b| b.0 <= self.at)].last() else { return Ok(0) };
+        let inside = self.at - begin;
+        let n = bit.size().saturating_sub(inside).min(buf.len() as u64) as usize;
+        let n = match bit {
+            Bit::New(b) if n > 0 => {
+                buf[..n].copy_from_slice(&b[inside as usize..][..n]);
+                n
+            }
+            Bit::Old(r) if n > 0 => {
+                self.data.seek(SeekFrom::Start(r.start + inside))?;
+                self.data.read(&mut buf[..n])?
+            }
+            _ => 0,
         };
         self.at += n as u64;
         Ok(n)
@@ -319,56 +347,17 @@ impl MediaSource for Sound {
     }
 }
 
-/// the same for videos that were written in parts: there the atoms about the picture get another name,
-/// so that nobody looks into them
-struct Hiding {
-    data: Box<dyn MediaSource>,
-    at: u64,
-    names: Vec<u64>,
-}
-
-impl Read for Hiding {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.data.read(buf)?;
-        let here = self.at..self.at + n as u64;
-        for name in &self.names {
-            for (at, b) in (*name..).zip(b"free").filter(|(at, _)| here.contains(at)) {
-                buf[(at - here.start) as usize] = *b;
-            }
-        }
-        self.at = here.end;
-        Ok(n)
-    }
-}
-
-impl Seek for Hiding {
-    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-        self.at = self.data.seek(to)?;
-        Ok(self.at)
-    }
-}
-
-impl MediaSource for Hiding {
-    fn is_seekable(&self) -> bool {
-        self.data.is_seekable()
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        self.data.byte_len()
-    }
-}
-
 /// the beginning of an atom
-pub struct Head {
-    pub name: [u8; 4],
+struct Head {
+    name: [u8; 4],
     /// how long this beginning is, and the whole atom
-    pub size: u64,
-    pub len: u64,
+    size: u64,
+    len: u64,
 }
 
 impl Head {
     /// nothing if it is none. `left` is how much of the file there is from here on.
-    pub fn read(b: &[u8; 16], left: u64) -> Option<Head> {
+    fn read(b: &[u8; 16], left: u64) -> Option<Head> {
         let name = *b[4..].first_chunk()?;
         let (size, len) = match u32_at(b, 0)? {
             0 => (8, left),
@@ -379,30 +368,118 @@ impl Head {
     }
 }
 
-impl Movie {
-    /// nothing when it is another kind of file
-    pub fn read(data: &mut dyn MediaSource) -> Option<Movie> {
-        let size = data.byte_len().or_else(|| data.seek(SeekFrom::End(0)).ok())?;
-        let (mut at, mut ftyp) = (0u64, vec![]);
-        while at < size {
-            let mut b = [0; 16];
-            data.seek(SeekFrom::Start(at)).ok()?;
-            // the last atom can be shorter than that
-            data.read_exact(&mut b[..(size - at).min(16) as usize]).ok()?;
-            let head = Head::read(&b, size - at)?;
-            if [b"ftyp", b"moov"].contains(&&head.name) {
-                let mut all = vec![0; usize::try_from(head.len).ok().filter(|n| *n < 1 << 30)?];
-                data.seek(SeekFrom::Start(at)).ok()?;
-                data.read_exact(&mut all).ok()?;
-                if head.name == *b"moov" {
-                    let moov = all.split_off(head.size as usize);
-                    return Some(Movie { ftyp, moov, place: at + head.size, size, sound: 0 });
-                }
-                ftyp = all;
+/// how much is read at once. in a browser only little of the file is at hand
+const AHEAD: usize = if cfg!(target_arch = "wasm32") { 1 << 12 } else { 1 << 18 };
+
+/// goes through a file from one thing to the next, and finds out what is in it
+pub struct Walk {
+    size: u64,
+    /// where the next thing begins
+    pub at: u64,
+    kind: Kind,
+}
+
+enum Kind {
+    Unknown,
+    Mkv(Box<mkv::Walk>),
+    /// with the tables of all parts and where they are, if it was written in parts
+    Mp4 {
+        ftyp: Vec<u8>,
+        moov: Vec<u8>,
+        parts: Vec<(u64, Vec<u8>)>,
+    },
+}
+
+impl Walk {
+    pub fn new(size: u64) -> Walk {
+        Walk { size, at: 0, kind: Kind::Unknown }
+    }
+
+    /// looks at everything in `b`, which is the file from `from` on.
+    /// gives back how many bytes it needs from `self.at` on, or nothing at the end.
+    pub fn go(&mut self, from: u64, b: &[u8]) -> Option<usize> {
+        while self.at < self.size {
+            let b = usize::try_from(self.at - from).ok().and_then(|at| b.get(at..)).unwrap_or(&[]);
+            match self.step(b) {
+                Ok(next) => self.at = next,
+                Err(n) if n > b.len() => return Some(n),
+                // the rest is broken
+                Err(_) => self.at = self.size,
             }
-            at += head.len;
         }
         None
+    }
+
+    fn step(&mut self, b: &[u8]) -> Result<u64, usize> {
+        let (at, left) = (self.at, self.size - self.at);
+        let need = |n: u64| {
+            let n = n.min(left) as usize;
+            b.get(..n).ok_or(n)
+        };
+        match &mut self.kind {
+            Kind::Mkv(w) => w.step(at, self.size, b),
+            Kind::Unknown => {
+                let known = need(4)? == mkv::FIRST;
+                self.kind = if known { Kind::Mkv(Box::default()) } else { Kind::Mp4 { ftyp: vec![], moov: vec![], parts: vec![] } };
+                Ok(at)
+            }
+            Kind::Mp4 { ftyp, moov, parts } => {
+                let mut first = [0; 16];
+                let b = need(16)?;
+                first[..b.len()].copy_from_slice(b);
+                let head = Head::read(&first, left).filter(|h| h.len < 1 << 30 || h.name == *b"mdat").ok_or(0usize)?;
+                match &head.name {
+                    b"ftyp" => *ftyp = need(head.len)?.to_vec(),
+                    b"moov" => {
+                        *moov = need(head.len)?[head.size as usize..].to_vec();
+                        if find(moov, &[b"mvex"]).is_none() {
+                            return Ok(self.size);
+                        }
+                    }
+                    b"moof" => parts.push((at, need(head.len)?[head.size as usize..].to_vec())),
+                    _ => {}
+                }
+                Ok(at + head.len)
+            }
+        }
+    }
+
+    /// where there was sound since the last time. for an mp4 this only shows at the end
+    pub fn sound(&mut self) -> Vec<Range<u64>> {
+        if let Kind::Mkv(w) = &mut self.kind { std::mem::take(&mut w.taken) } else { vec![] }
+    }
+
+    /// nothing when it was another kind of file
+    pub fn movie(self) -> Option<Movie> {
+        let size = self.size;
+        match self.kind {
+            Kind::Mkv(w) => w.movie(size),
+            Kind::Mp4 { ftyp, mut moov, parts } if !moov.is_empty() => {
+                if find(&moov, &[b"mvex"]).is_some() {
+                    moov = fragments::joined(&moov, &parts, size).unwrap_or(moov);
+                }
+                Some(Movie { ftyp, moov, size, sound: 0, zero: None, alone: vec![] })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Movie {
+    /// nothing when it is another kind of file
+    pub async fn read(tick: &Tick, data: &mut dyn MediaSource) -> Result<Option<Movie>, Fail> {
+        let size = data.byte_len().or_else(|| data.seek(SeekFrom::End(0)).ok()).unwrap_or(0);
+        let mut walk = Walk::new(size);
+        let (mut b, mut from) = (vec![], 0);
+        while let Some(n) = walk.go(from, &b) {
+            from = walk.at;
+            b.resize((n.max(AHEAD) as u64).min(size - from) as usize, 0);
+            if data.seek(SeekFrom::Start(from)).and_then(|_| data.read_exact(&mut b)).is_err() {
+                return Ok(None);
+            }
+            tick.at(from as f32 / size as f32).await?;
+        }
+        Ok(walk.movie())
     }
 
     fn traks(&self) -> impl Iterator<Item = Trak<'_>> {
@@ -419,8 +496,8 @@ impl Movie {
         })
     }
 
-    /// what a file with only the sound would begin with, and what follows in it
-    fn sound_file(&self) -> Option<(Vec<u8>, Vec<Moved>)> {
+    /// a file with only the sound
+    fn sound_file(&self) -> Option<Vec<Bit>> {
         let mut parts: Vec<Moved> = self.sound_places()?.into_iter().map(|p| (p, 0)).collect();
         let total: u64 = parts.iter().map(|p| p.0.end - p.0.start).sum();
         let long = total > (u32::MAX - (256 << 20)) as u64;
@@ -433,9 +510,9 @@ impl Movie {
             let kept = atoms(&self.moov).filter(|a| kind(a).is_none_or(|k| k == *b"soun"));
             let moov: Vec<u8> = kept
                 .flat_map(|a| {
-                    changed(a, &mut |a| {
-                        let places = chunk_places(a)?;
-                        Some(offsets(&places.into_iter().map(moved).collect::<Vec<_>>(), long))
+                    changed(a, &mut |a| match &a.name {
+                        b"stsd" => complete(a.body),
+                        _ => Some(offsets(&chunk_places(a)?.into_iter().map(moved).collect::<Vec<_>>(), long)),
                     })
                 })
                 .collect();
@@ -447,26 +524,37 @@ impl Movie {
             *new = at;
             at += old.end - old.start;
         }
-        Some((describe(&parts), parts))
+        Some(std::iter::once(Bit::New(describe(&parts))).chain(parts.into_iter().map(|p| Bit::Old(p.0))).collect())
     }
 
     /// the file as if there was only sound in it
-    pub fn only_sound(&self, data: Box<dyn MediaSource>) -> Box<dyn MediaSource> {
-        if let Some((head, parts)) = self.sound_file() {
-            let len = parts.last().map_or(head.len() as u64, |(old, new)| new + (old.end - old.start));
-            return Box::new(Sound { data, head, parts, len, at: 0 });
+    pub fn only_sound(&mut self, data: Box<dyn MediaSource>) -> Box<dyn MediaSource> {
+        let alone = std::mem::take(&mut self.alone);
+        match if alone.is_empty() { self.sound_file() } else { Some(alone) } {
+            Some(bits) => Box::new(Sound::new(data, bits)),
+            None => data,
         }
-        let others: Vec<Trak> = self.traks().filter(|t| t.kind != *b"soun").collect();
-        let settings = atoms(&self.moov).filter(|a| a.name == *b"mvex").flat_map(|a| atoms(a.body));
-        let settings = settings.filter(|a| u32_at(a.body, 4).is_some_and(|id| others.iter().any(|t| t.id == id)));
-        let all = others.iter().map(|t| t.atom).chain(settings);
-        let name = |a: Atom| self.place + (a.whole.as_ptr() as usize - self.moov.as_ptr() as usize) as u64 + 4;
-        Box::new(Hiding { data, at: 0, names: all.map(name).collect() })
     }
 
-    /// where in the file the sound of a video is. nothing if it is no video, or if there is no telling.
+    fn front(&self) -> Option<Vec<u8>> {
+        self.zero?;
+        let silent = |a: &Atom| find(a.body, &[b"mdia", b"hdlr"]).is_none_or(|b| b.get(8..12) != Some(b"soun"));
+        let describe = |by: usize| {
+            let move_on = &mut |a: Atom<'_>| Some(offsets(&chunk_places(a)?.iter().map(|p| p + by as u64).collect::<Vec<_>>(), true));
+            let moov: Vec<u8> = atoms(&self.moov).filter(silent).flat_map(|a| changed(a, move_on)).collect();
+            [&self.ftyp[..], &atom(b"moov", &[&moov]), b"\0\0\0\x01mdat", &(self.size + 16).to_be_bytes()].concat()
+        };
+        // the first time only shows how long it gets
+        Some(describe(describe(0).len()))
+    }
+
+    pub fn has_picture(&self) -> bool {
+        self.traks().any(|t| t.kind == *b"vide")
+    }
+
+    /// where in the file the sound is. nothing if there is no telling
     pub fn sound_places(&self) -> Option<Vec<Range<u64>>> {
-        if !self.traks().any(|t| t.kind == *b"vide") || find(&self.moov, &[b"mvex"]).is_some() {
+        if find(&self.moov, &[b"mvex"]).is_some() {
             return None;
         }
         let mut all = vec![];
@@ -564,7 +652,7 @@ impl Movie {
     /// something to know the picture by, if there is one that new sound can be put to
     fn picture_mark(&self) -> Option<(usize, u64)> {
         let written_in_parts = find(&self.moov, &[b"mvex"]).is_some();
-        if written_in_parts || !self.traks().any(|t| t.kind == *b"vide") {
+        if written_in_parts || !self.has_picture() {
             return None;
         }
         let all = self.picture()?;
@@ -715,7 +803,7 @@ impl Movie {
             let same = |t: &Trak| std::ptr::eq(t.atom.whole, a.whole);
             if let Some((c, _)) = cut.zip(traks.iter().find(|t| same(t))) {
                 out.extend(changed(a, &mut |a| match &a.name {
-                    b"tkhd" => Some([with_length(a, 20, seconds * scale), edts(seconds * scale, c.start as u32)].concat()),
+                    b"tkhd" => Some([with_length(a, 20, seconds * scale), edts(0.0, seconds * scale, c.start as u32)].concat()),
                     b"edts" | b"tref" => Some(vec![]),
                     b"mdhd" => with_scale(with_length(a, 16, c.end as f64), c.scale),
                     b"stbl" => c.stbl(a.body, &places[0], long),
@@ -742,8 +830,38 @@ impl Movie {
     }
 }
 
+/// chrome leaves out the end of what describes aac, but symphonia does not take it without
+fn complete(stsd: &[u8]) -> Option<Vec<u8>> {
+    let entry = atoms(stsd.get(8..)?).next()?;
+    let (fields, more) = entry.body.split_at_checked(28)?;
+    let esds = find(more, &[b"esds"])?;
+    let mut at = 4;
+    // a number for what it is, and then its length, seven bits at a time
+    let mut inside = |kind: u8, skip: usize| {
+        let from = at;
+        (*esds.get(at)? == kind).then_some(())?;
+        let mut len = 0;
+        while {
+            at += 1;
+            len = len << 7 | (*esds.get(at)? & 127) as usize;
+            esds[at] > 127
+        } {}
+        let to = at + 1 + len;
+        at += 1 + skip;
+        Some(from..to)
+    };
+    inside(3, 3)?;
+    let codec = inside(4, 0)?;
+    if esds.get(codec.end) == Some(&6) {
+        return None;
+    }
+    let all = [&[0; 3][..], esds.get(codec)?, &[6, 1, 2]].concat();
+    let esds = atom(b"esds", &[&[0, 0, 0, 0, 3, u8::try_from(all.len()).ok().filter(|n| *n < 128)?], &all]);
+    Some(atom(b"stsd", &[&stsd[..8], &atom(&entry.name, &[fields, &esds])]))
+}
+
 /// a copy in which `new` can swap or drop some of the atoms
-fn changed(a: Atom, new: &mut dyn FnMut(Atom) -> Option<Vec<u8>>) -> Vec<u8> {
+pub fn changed(a: Atom, new: &mut dyn FnMut(Atom) -> Option<Vec<u8>>) -> Vec<u8> {
     if let Some(n) = new(a) {
         return n;
     }
@@ -756,7 +874,7 @@ fn changed(a: Atom, new: &mut dyn FnMut(Atom) -> Option<Vec<u8>>) -> Vec<u8> {
 
 /// a copy with another length written into it, which sits at `at`.
 /// in newer versions that is 8 bytes later, because the two dates in front of it are longer.
-fn with_length(a: Atom, at: usize, len: f64) -> Vec<u8> {
+pub fn with_length(a: Atom, at: usize, len: f64) -> Vec<u8> {
     let len = len.round();
     let mut b = a.body.to_vec();
     let new = b.first() == Some(&1);
@@ -776,14 +894,16 @@ fn with_length(a: Atom, at: usize, len: f64) -> Vec<u8> {
     atom(&a.name, &[&b])
 }
 
-/// says that a track is played from `start` on, `len` steps of the movie long
-fn edts(len: f64, start: u32) -> Vec<u8> {
-    let len = len.round();
-    let list = match len <= u32::MAX as f64 {
-        true => be(&[0, 1, len as u32, start, 1 << 16]),
-        false => [&be(&[1 << 24, 1])[..], &(len as u64).to_be_bytes(), &be(&[0, start, 1 << 16])].concat(),
+/// says that a track is played from `start` on, `len` steps of the movie long, after a wait of some more
+pub fn edts(wait: f64, len: f64, start: u32) -> Vec<u8> {
+    let (wait, len) = (wait.round(), len.round());
+    let long = wait.max(len) > u32::MAX as f64;
+    let row = |len: f64, start: i32| match long {
+        true => [&(len as u64).to_be_bytes()[..], &(start as i64).to_be_bytes(), &be(&[1 << 16])].concat(),
+        false => be(&[len as u32, start as u32, 1 << 16]),
     };
-    atom(b"edts", &[&atom(b"elst", &[&list])])
+    let first = if wait > 0.0 { row(wait, -1) } else { vec![] };
+    atom(b"edts", &[&atom(b"elst", &[&be(&[(long as u32) << 24, 1 + (wait > 0.0) as u32]), &first, &row(len, start as i32)])])
 }
 
 /// the same for the steps per second of a whole atom
@@ -877,7 +997,7 @@ impl Aac {
 
     /// skips what the encoder put in front, and what it needed to fill the last frame
     fn edts(&self, scale: f64) -> Vec<u8> {
-        edts(self.len as f64 * scale / self.rate as f64, self.skip as u32)
+        edts(0.0, self.len as f64 * scale / self.rate as f64, self.skip as u32)
     }
 
     fn stbl(&self, places: &[u64], long: bool, mov: bool) -> Vec<u8> {
@@ -952,7 +1072,7 @@ mod tests {
     use crate::{audio::Source, job::wait};
 
     fn read(b: &[u8]) -> Movie {
-        Movie::read(&mut std::io::Cursor::new(b.to_vec())).unwrap()
+        wait(Movie::read(&Tick::quiet(), &mut std::io::Cursor::new(b.to_vec()))).unwrap().unwrap()
     }
 
     /// the chunks of every track but the sound
@@ -969,9 +1089,33 @@ mod tests {
         all
     }
 
+    /// the same video as an mkv, and as an mp4 that was written in parts
+    #[test]
+    fn other_files_have_the_same_picture() {
+        let look = |b: &[u8]| {
+            let r = read(b).reel().unwrap();
+            let zero = r.frames[r.order[0]].shown;
+            let frame = |f: &cut::Frame| {
+                let time = ((f.shown - zero) as f64 / r.scale * 30.0 * 100.0).round();
+                (time, f.key, b[f.data.bytes.start as usize..f.data.bytes.end as usize].to_vec())
+            };
+            (r.frames.iter().map(frame).collect::<Vec<_>>(), r.nth(1.01), r.setup)
+        };
+        let want = look(include_bytes!("../tests/odd/numbers.mp4"));
+        assert!(want.0.len() == 120 && want.0[1].0 == 300.0 && want.1 == 30);
+        for other in [&include_bytes!("../tests/odd/numbers.mkv")[..], include_bytes!("../tests/odd/parts.mp4")] {
+            assert!(look(other) == want);
+        }
+    }
+
     #[test]
     fn the_picture_stays_exactly_as_it_is() {
-        for old in [&include_bytes!("../tests/odd/film.mp4")[..], include_bytes!("../tests/odd/trimmed.mov")] {
+        for old in [
+            &include_bytes!("../tests/odd/film.mp4")[..],
+            include_bytes!("../tests/odd/trimmed.mov"),
+            include_bytes!("../tests/odd/numbers.mkv"),
+            include_bytes!("../tests/odd/parts.mp4"),
+        ] {
             let mut m = read(old);
             let id = m.traks().find(|t| t.kind == *b"soun").unwrap().id;
             m.sound = id;
@@ -1043,7 +1187,7 @@ mod tests {
                     let at = moov + 8 + (seed >> 8) as usize % (end - moov - 8);
                     b[at] = (seed >> 3) as u8;
                 }
-                if let Some(mut m) = Movie::read(&mut std::io::Cursor::new(b)) {
+                if let Some(mut m) = wait(Movie::read(&Tick::quiet(), &mut std::io::Cursor::new(b))).unwrap() {
                     m.sound = 2;
                     m.played();
                     m.keys();

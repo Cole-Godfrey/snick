@@ -2,9 +2,13 @@
 
 use crate::{
     job::{Fail, Tick},
-    movie::Bit,
+    movie::{Bit, Movie},
 };
 use std::sync::{Arc, mpsc::Sender};
+use symphonia::core::io::MediaSource;
+
+/// what is in a file, what is known already when it is a video, and what is left of the progress bar
+pub type Opened = (Box<dyn MediaSource>, Option<Movie>, Tick);
 
 #[derive(Clone)]
 pub enum Input {
@@ -26,28 +30,29 @@ impl Input {
         }
     }
 
-    /// has to come before it is opened, because a browser only reads files in the background.
-    /// gives back what is left of the progress bar.
-    pub async fn ready(&mut self, tick: Tick) -> Result<Tick, Fail> {
-        #[cfg(target_arch = "wasm32")]
-        if let Input::File(_, f) = self {
-            f.read(&tick.part(0.0, 0.4)).await?;
-            return Ok(tick.part(0.4, 1.0));
-        }
-        Ok(tick)
-    }
-
-    pub fn open(&self) -> std::io::Result<Box<dyn symphonia::core::io::MediaSource>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn data(&self) -> std::io::Result<Box<dyn MediaSource>> {
         Ok(match self {
-            #[cfg(not(target_arch = "wasm32"))]
             Input::Path(p) => Box::new(std::fs::File::open(p)?),
             Input::Bytes(_, b) => Box::new(std::io::Cursor::new(b.clone())),
-            #[cfg(target_arch = "wasm32")]
-            Input::File(_, f) => Box::new(
-                f.open()
-                    .ok_or_else(|| std::io::Error::other("the browser cannot read it, maybe it is too big. the desktop version can"))?,
-            ),
         })
+    }
+
+    /// a browser only reads files in the background, so that takes a while there
+    pub async fn open(&mut self, tick: Tick) -> Result<Opened, Fail> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return match self.data() {
+            Ok(data) => Ok((data, None, tick)),
+            Err(e) => Err(Fail::because(format!("could not open {}: {e}", self.name()))),
+        };
+        #[cfg(target_arch = "wasm32")]
+        match self {
+            Input::Bytes(_, b) => Ok((Box::new(std::io::Cursor::new(b.clone())), None, tick)),
+            Input::File(name, f) => {
+                let (data, movie) = f.read(name, &tick.part(0.0, 0.4)).await?;
+                Ok((Box::new(data), movie, tick.part(0.4, 1.0)))
+            }
+        }
     }
 }
 
@@ -89,7 +94,7 @@ pub fn write(path: &std::path::Path, from: Option<&Input>, bits: &[Bit]) -> std:
         io::{self, Read, Seek, SeekFrom, Write},
     };
     let fill = |f: &mut fs::File| {
-        let mut old = from.map(Input::open).transpose()?;
+        let mut old = from.map(Input::data).transpose()?;
         for b in bits {
             match (b, &mut old) {
                 (Bit::New(b), _) => f.write_all(b)?,
@@ -218,13 +223,7 @@ mod web {
     }
 
     #[derive(Clone)]
-    pub struct File {
-        place: Place,
-        data: Option<Parts<Memory>>,
-    }
-
-    #[derive(Clone)]
-    enum Place {
+    pub enum File {
         Here(web_sys::Blob),
         /// next to the page
         There(&'static str),
@@ -234,45 +233,38 @@ mod web {
     unsafe impl Sync for File {}
 
     impl File {
-        pub fn next_to_the_page(path: &'static str) -> File {
-            File { place: Place::There(path), data: None }
-        }
-
-        pub fn open(&self) -> Option<Parts<Memory>> {
-            self.data.clone()
-        }
-
         fn blob(&self) -> Option<&web_sys::Blob> {
-            if let Place::Here(b) = &self.place { Some(b) } else { None }
+            if let File::Here(b) = self { Some(b) } else { None }
         }
 
-        pub async fn read(&mut self, tick: &Tick) -> Result<(), Fail> {
-            if let Place::There(path) = self.place {
+        pub async fn read(&mut self, name: &str, tick: &Tick) -> Result<(Parts<Memory>, Option<Movie>), Fail> {
+            let gone = || Fail::because(format!("could not open {name}. it may be too big for a browser, the desktop version can do it"));
+            if let File::There(path) = *self {
                 let get = async {
                     let answer: web_sys::Response = JsFuture::from(web_sys::window()?.fetch_with_str(path)).await.ok()?.unchecked_into();
                     let all = answer.ok().then(|| answer.blob().ok())??;
                     Some(JsFuture::from(all).await.ok()?.unchecked_into())
                 };
-                self.place = Place::Here(get.await.ok_or_else(|| Fail::because("could not get the file. are you offline?"))?);
+                *self = File::Here(get.await.ok_or_else(|| Fail::because("could not get the file. are you offline?"))?);
             }
-            let Some(blob) = self.blob() else { return Ok(()) };
+            let blob = self.blob().ok_or_else(gone)?;
             let size = blob.size() as u64;
             let get = async |r: Range<u64>| {
                 let part = blob.slice_with_f64_and_f64(r.start as f64, r.end as f64).ok()?;
                 let data = JsFuture::from(part.array_buffer()).await.ok()?;
                 Some(Memory(js_sys::Uint8Array::new(&data)))
             };
-            let mut data = if size > 32 << 20 { Parts::of_video(tick, size, get).await? } else { None };
-            if data.is_none() {
-                data = get(0..size).await.map(|all| Parts::whole(size, all));
+            if size > 32 << 20
+                && let Some((parts, movie)) = Parts::of_video(tick, size, get).await?
+            {
+                return Ok((parts, Some(movie)));
             }
-            self.data = data;
-            Ok(())
+            Ok((Parts::whole(size, get(0..size).await.ok_or_else(gone)?), None))
         }
     }
 
     fn input(file: web_sys::File) -> Input {
-        Input::File(file.name(), File { place: Place::Here(file.into()), data: None })
+        Input::File(file.name(), File::Here(file.into()))
     }
 
     pub fn can_drop() -> bool {
@@ -362,17 +354,19 @@ mod web {
         web_sys::Blob::new_with_u8_array_sequence_and_options(parts, &o)
     }
 
-    /// a link to a file that works in this tab
-    pub fn address(input: &Input, mime: &str) -> Option<String> {
-        let made;
-        let blob: &web_sys::Blob = match input {
-            Input::File(_, f) => f.blob()?,
-            Input::Bytes(_, b) => {
-                made = blob(&js_sys::Array::of1(&js_sys::Uint8Array::from(&b[..])), mime).ok()?;
-                &made
-            }
+    /// a link to a file that works in this tab, with something in front of it
+    pub fn address(front: Option<Vec<u8>>, input: &Input, mime: &str) -> Option<String> {
+        let bytes = |b: &[u8]| JsValue::from(js_sys::Uint8Array::from(b));
+        let file = match input {
+            Input::File(_, f) => f.blob()?.into(),
+            Input::Bytes(_, b) => bytes(b),
         };
-        web_sys::Url::create_object_url_with_blob(blob).ok()
+        let parts = js_sys::Array::new();
+        if let Some(b) = front {
+            parts.push(&bytes(&b));
+        }
+        parts.push(&file);
+        web_sys::Url::create_object_url_with_blob(&blob(&parts, mime).ok()?).ok()
     }
 
     /// asks before the tab is closed while there are unsaved changes

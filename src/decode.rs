@@ -1,4 +1,4 @@
-//! opening files: wav, mp3, flac, ogg, opus, m4a, aiff, and the sound of mp4, mkv and webm videos
+//! getting the sound out of files: wav, mp3, flac, ogg, opus, m4a, aiff, and mp4, mkv and webm videos
 
 use crate::{
     audio::{Builder, Source},
@@ -21,14 +21,20 @@ use symphonia::core::{
 pub const ENDINGS: &[&str] =
     &["wav", "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "aif", "aiff", "caf", "mp4", "m4v", "mov", "mkv", "mka", "webm"];
 
-/// the sound, and what else is known about it when it comes from an mp4 or mov file
-pub async fn open(tick: &Tick, mut data: Box<dyn MediaSource>, name: &str) -> Result<(Track, Option<Movie>), Fail> {
+/// the sound, what else is known about it when it comes from a video, and whether there is a picture. `movie` is what was
+/// known before.
+pub async fn open(
+    tick: &Tick,
+    mut data: Box<dyn MediaSource>,
+    movie: Option<Movie>,
+    name: &str,
+) -> Result<(Track, Option<Movie>, bool), Fail> {
     let mut hint = Hint::new();
     if let Some((_, end)) = name.rsplit_once('.') {
         hint.with_extension(&end.to_lowercase());
     }
-    let mut movie = Movie::read(&mut *data);
-    if let Some(m) = &movie {
+    let mut movie = if movie.is_some() { movie } else { Movie::read(tick, &mut *data).await? };
+    if let Some(m) = &mut movie {
         data = m.only_sound(data);
     }
     data.seek(SeekFrom::Start(0)).map_err(Fail::because)?;
@@ -36,6 +42,7 @@ pub async fn open(tick: &Tick, mut data: Box<dyn MediaSource>, name: &str) -> Re
     let mut format = symphonia::default::get_probe()
         .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
         .map_err(|_| Fail::because("this does not look like a sound file i can read"))?;
+    let picture = movie.as_ref().is_some_and(Movie::has_picture) || format.first_track(TrackType::Video).is_some();
     let track = format.default_track(TrackType::Audio).ok_or_else(|| Fail::because("there is no sound in this file"))?;
     let mut params =
         track.codec_params.as_ref().and_then(|c| c.audio()).ok_or_else(|| Fail::because("there is no sound in this file"))?.clone();
@@ -62,7 +69,13 @@ pub async fn open(tick: &Tick, mut data: Box<dyn MediaSource>, name: &str) -> Re
 
     // when a packet is due, in seconds
     let kind = format.format_info().short_name;
-    let mut start = (kind != "matroska").then_some(0.0);
+    let mut start = match movie.as_ref().and_then(|m| m.zero) {
+        // the encoder may have put something in front
+        Some(zero) => Some(zero - list.first().and_then(|r| r.0).unwrap_or(0.0)),
+        None => (kind != "matroska").then_some(0.0),
+    };
+    // its sound can begin a little later than the picture
+    let mut least = if movie.as_ref().is_some_and(|m| m.zero.is_some()) { 0.002 } else { 0.1 };
     let mut due = |p: &Packet| {
         let time = p.pts.get() as f64 * step;
         time - *start.get_or_insert(time)
@@ -72,7 +85,7 @@ pub async fn open(tick: &Tick, mut data: Box<dyn MediaSource>, name: &str) -> Re
     let mut limit = if ["isomp4", "matroska"].contains(&kind) { 4.0 * 3600.0 } else { 0.0 };
     let mut gap = |due: f64, rate: u32, have: usize| {
         let missing = due - have as f64 / rate as f64;
-        if !(0.1..=limit).contains(&missing) {
+        if !(std::mem::replace(&mut least, 0.1)..=limit).contains(&missing) {
             return 0;
         }
         limit -= missing;
@@ -148,7 +161,8 @@ pub async fn open(tick: &Tick, mut data: Box<dyn MediaSource>, name: &str) -> Re
                 continue;
             }
             let rate = dec.decode(&p, &mut block)?;
-            if rate == 0 || block.is_empty() {
+            // the first packet of vorbis has nothing to hear yet
+            if rate == 0 || block.first().is_none_or(Vec::is_empty) {
                 continue;
             }
             let to = out.get_or_insert_with(|| Builder::new(rate, block.len(), tight));
@@ -164,7 +178,7 @@ pub async fn open(tick: &Tick, mut data: Box<dyn MediaSource>, name: &str) -> Re
     let mut sound = out.finish();
     sound.tags = Tags::read(format.metadata()).into();
     let list = movie.as_ref().map(Movie::played).unwrap_or_default();
-    Ok((played(sound, &list), movie))
+    Ok((played(sound, &list), movie, picture))
 }
 
 enum Decoder {

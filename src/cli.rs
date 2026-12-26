@@ -104,9 +104,9 @@ fn work(w: Wish) -> Result<String, Fail> {
         return Err(Fail::because(format!("{to} is there already. --force writes over it")));
     }
     let input = Input::Path(w.from.clone());
-    let data = input.open().map_err(|e| Fail::because(format!("could not open {from}: {e}")))?;
-    let (mut t, movie) = wait(decode::open(&tick, data, &input.name()))?;
-    let film = movie.and_then(|m| Film::new(input, &m, t.len()));
+    let data = input.data().map_err(|e| Fail::because(format!("could not open {from}: {e}")))?;
+    let (mut t, movie, _) = wait(decode::open(&tick, data, None, &input.name()))?;
+    let film = movie.and_then(|m| Film::new(input, m, t.len()));
 
     let ending = w.to.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let format = match &ending[..] {
@@ -120,7 +120,7 @@ fn work(w: Wish) -> Result<String, Fail> {
     };
     let film = match film.filter(|_| format.is_none()) {
         Some(f) if f.ending != ending => {
-            return Err(Fail::because(format!("the picture is copied as it is, so the new file has to end in .{} too", f.ending)));
+            return Err(Fail::because(format!("the picture is copied as it is, so the new file has to end in .{}", f.ending)));
         }
         None if format.is_none() => return Err(Fail::because(format!("{from} has no picture that could go into {to}"))),
         f => f,

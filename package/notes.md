@@ -1,4 +1,4 @@
-it edits videos now. when you cut the sound, the picture is cut along with it and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before. you see the picture while you work.
+it edits videos now, from mp4, mov, mkv and webm files. when you cut the sound, the picture is cut along with it and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before. you see the picture while you work.
 
 also new:
 

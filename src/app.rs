@@ -158,7 +158,9 @@ enum Dialog {
 struct New {
     name: String,
     track: Track,
-    film: Option<Film>,
+    film: Option<Arc<Film>>,
+    /// there is a picture, but not one that can be cut
+    blind: bool,
     recorded: bool,
 }
 
@@ -342,12 +344,12 @@ impl App {
     pub fn load(&mut self, ctx: &egui::Context, mut input: Input) {
         let name = input.name();
         self.start(ctx, format!("opening {name}"), move |tick| async move {
-            let tick = input.ready(tick).await?;
-            let data = input.open().map_err(|e| Fail::because(format!("could not open {name}: {e}")))?;
-            let (track, movie) = decode::open(&tick, data, &name).await?;
-            let film = movie.and_then(|m| Film::new(input, &m, track.len()));
+            let (data, movie, tick) = input.open(tick).await?;
+            let (track, movie, picture) = decode::open(&tick, data, movie, &name).await?;
+            let film = movie.and_then(|m| Film::new(input, m, track.len())).map(Arc::new);
             let track = film.as_ref().map_or_else(|| track.clone(), |f| f.marked(&track));
-            Ok(Msg::Opened(New { name, track, film, recorded: false }))
+            let blind = picture && film.is_none();
+            Ok(Msg::Opened(New { name, track, film, blind, recorded: false }))
         });
     }
 
@@ -467,8 +469,11 @@ impl App {
         }
     }
 
-    fn show_new(&mut self, ctx: &egui::Context, New { name, track, film, recorded }: New) {
+    fn show_new(&mut self, ctx: &egui::Context, New { name, track, film, blind, recorded }: New) {
         self.stop();
+        if blind {
+            self.say("i can only take the sound from this video", false);
+        }
         self.screen = film.as_ref().and_then(|f| Screen::new(ctx, f));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} - snick")));
         self.export.name.clear();
@@ -487,7 +492,7 @@ impl App {
             self.doc = Some(d);
         } else {
             let mut d = Doc::new(name, track);
-            d.film = film.map(Arc::new);
+            d.film = film;
             self.doc = Some(d);
         }
     }
@@ -707,7 +712,7 @@ impl App {
     }
 
     pub fn recorded(&mut self, ctx: &egui::Context, s: Source) {
-        self.arrive(ctx, New { name: "recording".into(), track: Track::from_source(s), film: None, recorded: true });
+        self.arrive(ctx, New { name: "recording".into(), track: Track::from_source(s), film: None, blind: false, recorded: true });
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
@@ -1587,7 +1592,7 @@ impl App {
         }
         #[cfg(target_arch = "wasm32")]
         if link(198.0, "or a video from the moon, 1971", "try it with a video") {
-            self.load(&ctx, Input::File("hammer and feather.mp4".into(), platform::File::next_to_the_page("hammer.mp4")));
+            self.load(&ctx, Input::File("hammer and feather.mp4".into(), platform::File::There("hammer.mp4")));
         }
         if cfg!(target_arch = "wasm32") {
             let row = Rect::from_center_size(pos2(c.x, r.bottom() - 26.0), vec2(r.width(), 20.0));
