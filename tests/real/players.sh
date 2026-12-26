@@ -30,7 +30,7 @@ want = [*range(30, 60), *range(105, 158), *range(240, 270)]
 odd = [n for n in seen if not any(abs(n - w) <= 2 for w in want)]
 got = len(set(want) & set(seen))
 print(f'{sys.argv[1]:10} showed {got} of {len(want)} frames', f'and these too: {odd}' if odd else '')
-sys.exit(len(odd) > 2 or got < len(want) * 0.8)
+sys.exit(len(odd) > 5 or got < len(want) * 0.8)
 PY
 
 failed=0

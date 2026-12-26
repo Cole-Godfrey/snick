@@ -2,7 +2,9 @@
 
 a small audio editor for mac, linux, windows and the browser. you can [try it in a tab](https://cole-godfrey.github.io/snick/) first, nothing gets uploaded.
 
-![neil armstrong's first words on the moon. the hiss goes away, the long pauses get shorter, the last phrase is cut and put back, and then the spectrum comes up](.github/demo.webp)
+it works on videos too. when you cut the sound, the picture is cut along with it and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before.
+
+![an astronaut on the moon explains what he's about to drop. the hiss goes away, the long pauses are cut out of the sound and the picture, and it's saved as a video again](.github/demo.webp)
 
 it's for when audacity is too much and the websites are full of ads. open a file, cut out what's wrong, make the voice clearer, save it.
 
@@ -22,7 +24,7 @@ it's for when audacity is too much and the websites are full of ads. open a file
 - **clean voice** takes hiss, hum and traffic out of speech
 - **shorten pauses** marks what it's going to take out while you move the slider
 - **loudness** for podcasts (-16 lufs), music (-14) or tv (-23)
-- **videos** keep their picture. open an mp4 or mov, fix the sound and save it as a video again. only the sound is encoded, so it's quick and the picture loses nothing
+- **videos** show their picture while you work, and it follows every cut. [how that works](#cutting-videos)
 - volume, fades, silence, reverse, tone, pitch, and speed with or without changing the pitch
 - records from your microphone
 - colors show how high the sound is, from red for bass to turquoise for hiss. `s` shows the whole spectrum
@@ -44,6 +46,24 @@ it opens wav, mp3, flac, ogg, opus, m4a, aiff and caf, and the sound of mp4, mov
 
 the usual ones for undo, cut, copy, paste, open and save work too.
 
+## without a window
+
+the main things work from a terminal too, so you can put them in a script:
+
+```sh
+snick talk.mp4 -o short.mp4 --clean --pauses
+```
+
+`snick --help` has the rest. on a mac the program is inside the app, at `snick.app/Contents/MacOS/snick`.
+
+## cutting videos
+
+most frames of a video only say what changed since the one before, so after a cut a player still needs everything since the last complete frame. that's why most tools encode the picture again, or only cut where there's a complete frame. snick leaves the needed frames in the file and lets them last a few millionths of a second, so they get decoded but you don't see them.
+
+this means some of what you cut out is still in there, hidden. if it's something nobody may see, encode the video once more, for example with [handbrake](https://handbrake.fr). some players also change the picture one frame early at a cut.
+
+it can save mp4 and mov. from mkv and webm it only takes the sound. the desktop version doesn't show the picture of av1 and vp9 videos yet, but it cuts them all the same.
+
 ## how it works
 
 a file is read once and never changed after that. what you edit is a list of pieces that point into it, so a cut is a new list with one more piece, and undo is the old list. it's written in rust with [egui](https://github.com/emilk/egui), and the browser version is the same code. the voice cleaning is a rust version of [rnnoise](https://jmvalin.ca/demo/rnnoise/), a small neural network that runs on your computer.
@@ -52,4 +72,4 @@ to build it, run `cargo run --release`, or `trunk serve --release` for the brows
 
 ## license
 
-mit. the parts it's made of are listed in `licenses.txt` in every download. the voice in the demo is neil armstrong's, from nasa.
+mit. the parts it's made of are listed in `licenses.txt` in every download. the demo is david scott with a hammer and a feather on the moon in 1971, and the sample in the app is neil armstrong. both are from nasa.

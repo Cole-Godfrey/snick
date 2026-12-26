@@ -699,8 +699,8 @@ pub fn samples(stbl: &[u8]) -> Option<Vec<Sample>> {
             while left == 0 {
                 (left, step) = steps.next()?;
             }
-            // a day of a thousand frames per second
-            if out.len() > 100_000_000 {
+            // a day of 240 frames per second
+            if out.len() > 21_000_000 {
                 return None;
             }
             out.push(Sample { chunk, bytes: at..end, time });
@@ -881,23 +881,32 @@ mod tests {
 
     #[test]
     fn broken_files_do_no_harm() {
-        let whole = include_bytes!("../tests/odd/film.mp4");
-        let (moov, end) = {
-            let at = whole.windows(4).position(|w| w == b"moov").unwrap() - 4;
-            (at, at + u32_at(whole, at).unwrap() as usize)
-        };
-        let mut seed = 7u32;
-        for _ in 0..3000 {
-            let mut b = whole.to_vec();
-            for _ in 0..3 {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let at = moov + 8 + (seed >> 8) as usize % (end - moov - 8);
-                b[at] = (seed >> 3) as u8;
-            }
-            if let Some(mut m) = Movie::read(&mut std::io::Cursor::new(b)) {
-                m.sound = 2;
-                m.played();
-                m.picture_mark();
+        let t = Track::from_source(Source::new(48_000, vec![vec![0.1; 48_000]]));
+        let sound = wait(aac(&Tick::quiet(), &t, 0..t.len(), 128)).unwrap();
+        let parts = [(0.4, Some((0.1, 1.0))), (0.3, None), (0.3, Some((1.2, 2.0)))];
+        for whole in [&include_bytes!("../tests/odd/film.mp4")[..], include_bytes!("../tests/odd/numbers.mp4")] {
+            let (moov, end) = {
+                let at = whole.windows(4).position(|w| w == b"moov").unwrap() - 4;
+                (at, at + u32_at(whole, at).unwrap() as usize)
+            };
+            let mut seed = 7u32;
+            for _ in 0..3000 {
+                let mut b = whole.to_vec();
+                for _ in 0..3 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let at = moov + 8 + (seed >> 8) as usize % (end - moov - 8);
+                    b[at] = (seed >> 3) as u8;
+                }
+                if let Some(mut m) = Movie::read(&mut std::io::Cursor::new(b)) {
+                    m.sound = 2;
+                    m.played();
+                    m.keys();
+                    m.reel();
+                    if m.picture_mark().is_some() {
+                        let cut = m.cut(&parts);
+                        m.with_sound(&sound, cut.as_ref());
+                    }
+                }
             }
         }
     }
