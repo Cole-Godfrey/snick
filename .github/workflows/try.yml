@@ -1,0 +1,62 @@
+name: try
+# starts the window on linux and takes pictures of it, and builds the arch package
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  window:
+    runs-on: ubuntu-latest
+    env:
+      LIBGL_ALWAYS_SOFTWARE: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev xvfb imagemagick sway grim libgl1-mesa-dri
+          cargo build --release --locked
+          mkdir pictures
+      - name: x11
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" sh -c '
+            target/release/snick assets/moon.opus & app=$!
+            sleep 6
+            import -window root pictures/x11.png
+            kill $app'
+      - name: wayland, with an omarchy theme that changes
+        run: |
+          theme=~/.local/state/omarchy/current/theme
+          mkdir -p $theme
+          raw=https://raw.githubusercontent.com/omacom/omarchy/HEAD/themes
+          curl -sSfo $theme/colors.toml $raw/tokyo-night/colors.toml
+          export XDG_RUNTIME_DIR=$(mktemp -d) WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+          echo 'output HEADLESS-1 resolution 1280x800' > sway.conf
+          sway -c sway.conf & sway=$!
+          sleep 3
+          export WAYLAND_DISPLAY=$(basename "$(ls $XDG_RUNTIME_DIR/wayland-? | head -1)")
+          target/release/snick assets/moon.opus & app=$!
+          sleep 5
+          grim pictures/wayland.png
+          curl -sSfo $theme/colors.toml $raw/gruvbox/colors.toml
+          sleep 3
+          grim pictures/wayland-later.png
+          kill $app $sway
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pictures
+          path: pictures
+
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - run: |
+          pacman -Syu --noconfirm git
+          useradd -m me
+          echo 'me ALL=(ALL) NOPASSWD: ALL' >> /etc/sudoers
+          su me -c 'cd && curl -sSfO https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/package/PKGBUILD && makepkg -si --noconfirm'
+          snick --version
+          pacman -Ql snick-git

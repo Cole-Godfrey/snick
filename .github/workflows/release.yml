@@ -1,0 +1,72 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # an old ubuntu, so that it also starts on older systems
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+          - { os: ubuntu-22.04-arm, name: linux-aarch64 }
+          - { os: macos-latest, name: mac }
+          - { os: windows-latest, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable && rustup default stable
+      - run: mkdir out && python package/licenses.py "$(rustc -vV | sed -n 's/host: //p')" > licenses.txt
+
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y libasound2-dev
+          cargo build --release --locked
+          mkdir snick && cp target/release/snick package/snick.desktop LICENSE licenses.txt snick
+          cp assets/icon.png snick/snick.png
+          tar czf out/snick-${{ matrix.name }}.tar.gz snick
+
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          export MACOSX_DEPLOYMENT_TARGET=11.0
+          cargo build --release --locked --target x86_64-apple-darwin --target aarch64-apple-darwin
+          app=snick.app/Contents
+          mkdir -p $app/MacOS $app/Resources
+          lipo -create -output $app/MacOS/snick target/{x86_64,aarch64}-apple-darwin/release/snick
+          sed "s/VERSION/${GITHUB_REF_NAME#v}/" package/Info.plist > $app/Info.plist
+          cp assets/icon.icns LICENSE licenses.txt $app/Resources
+          codesign --force --sign - snick.app
+          ditto -c -k --keepParent snick.app out/snick-mac.zip
+
+      - if: runner.os == 'Windows'
+        run: |
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked
+          mkdir snick && cp target/release/snick.exe LICENSE licenses.txt snick
+          7z a out/snick-${{ matrix.name }}.zip snick
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --notes-file package/notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,110 @@
+//! saves a sound in every format, opens it again and compares
+
+use snick::{
+    audio::Source,
+    decode,
+    encode::{Format, encode},
+    job::{Fail, Tick, wait},
+    track::Track,
+};
+use std::io::Cursor;
+
+fn song(rate: u32, channels: usize) -> Track {
+    let step = std::f64::consts::TAU / rate as f64;
+    let ch = (0..channels)
+        .map(|c| {
+            (0..rate as usize * 3)
+                .map(|i| {
+                    let t = i as f64 * step;
+                    let swell = 0.5 + 0.5 * (t * 0.7).sin();
+                    ((t * (220.0 + 110.0 * c as f64)).sin() * 0.3 + (t * 1330.0).sin() * 0.1 * swell) as f32
+                })
+                .collect()
+        })
+        .collect();
+    Track::from_source(Source::new(rate, ch))
+}
+
+fn open(bytes: Vec<u8>, name: &str) -> Result<Track, Fail> {
+    wait(decode::open(&Tick::quiet(), Box::new(Cursor::new(bytes)), name)).map(Track::from_source)
+}
+
+/// how much stronger the sound is than the difference, in decibels
+fn closeness(a: &Track, b: &Track) -> f64 {
+    let (x, y) = (a.render(0..a.len()), b.render(0..a.len()));
+    let (mut s, mut n) = (0.0f64, 1e-20f64);
+    for (x, y) in x.iter().zip(&y) {
+        // the first and last moments of lossy formats are always a bit off
+        for (x, y) in x.iter().zip(y).skip(3000).take(a.len() - 6000) {
+            s += (x * x) as f64;
+            n += ((x - y) * (x - y)) as f64;
+        }
+    }
+    10.0 * (s / n).log10()
+}
+
+#[test]
+fn every_format_survives_a_round_trip() {
+    for (rate, channels) in [(44_100, 2), (48_000, 1), (32_000, 2)] {
+        let t = song(rate, channels);
+        for (f, at_least) in [
+            (Format::Wav { bits: 32 }, 140.0),
+            (Format::Wav { bits: 24 }, 120.0),
+            (Format::Wav { bits: 16 }, 75.0),
+            (Format::Flac { bits: 24 }, 120.0),
+            (Format::Flac { bits: 16 }, 75.0),
+            (Format::Mp3 { kbps: 192 }, 30.0),
+            (Format::Opus { kbps: 128 }, 20.0),
+        ] {
+            let bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f)).unwrap();
+            let back = open(bytes, &format!("x.{}", f.ending())).unwrap();
+            assert_eq!(back.channels, channels, "{f:?}");
+            if back.rate == rate {
+                let c = closeness(&t, &back);
+                assert!(c > at_least, "{f:?} at {rate}: {c:.1} db");
+            }
+            // to the sample, even for the formats that add silence of their own
+            let want = (t.seconds() * back.rate as f64).round() as usize;
+            assert_eq!(back.len(), want, "{f:?} at {rate}");
+        }
+    }
+}
+
+#[test]
+fn unusual_rates_can_be_saved_too() {
+    for rate in [8_000, 22_050, 96_000] {
+        let t = song(rate, 1);
+        for f in [Format::Mp3 { kbps: 128 }, Format::Opus { kbps: 64 }] {
+            let bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f)).unwrap();
+            let back = open(bytes, "x").unwrap();
+            assert_eq!(back.len(), back.rate as usize * 3, "{f:?} at {rate}");
+        }
+    }
+}
+
+#[test]
+fn sixteen_bit_files_come_out_exactly_as_they_went_in() {
+    let t = song(44_100, 2);
+    let first = wait(encode(&Tick::quiet(), &t, 0..t.len(), Format::Wav { bits: 16 })).unwrap();
+    let again = open(first.clone(), "x.wav").unwrap();
+    let second = wait(encode(&Tick::quiet(), &again, 0..again.len(), Format::Wav { bits: 16 })).unwrap();
+    assert!(first == second);
+}
+
+#[test]
+fn junk_is_refused_politely() {
+    for junk in [vec![], vec![7; 5000], b"just some text, not music at all".repeat(40)] {
+        assert!(matches!(open(junk, "song.mp3"), Err(Fail::Because(_))));
+    }
+}
+
+#[test]
+fn a_file_that_was_cut_off_opens_as_far_as_it_goes() {
+    let t = song(44_100, 2);
+    for f in [Format::Flac { bits: 16 }, Format::Mp3 { kbps: 192 }, Format::Wav { bits: 16 }] {
+        let mut bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f)).unwrap();
+        bytes.truncate(bytes.len() / 2);
+        let back = open(bytes, &format!("x.{}", f.ending())).unwrap();
+        assert!(back.seconds() > 1.2, "{f:?}: {}", back.seconds());
+    }
+}

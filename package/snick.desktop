@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=snick
+GenericName=Audio Editor
+Comment=A small audio editor
+Exec=snick %f
+Icon=snick
+Terminal=false
+Categories=AudioVideo;Audio;AudioVideoEditing;
+MimeType=audio/mpeg;audio/x-wav;audio/wav;audio/flac;audio/x-flac;audio/ogg;audio/opus;audio/mp4;audio/x-m4a;audio/aac;audio/aiff;audio/x-aiff;
+StartupWMClass=snick

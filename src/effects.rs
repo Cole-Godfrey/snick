@@ -1,0 +1,408 @@
+//! what can be done to the selection, or to everything when nothing is selected
+
+use crate::{
+    audio::{BIN, BLOCK, Builder},
+    dsp::{self, Biquad},
+    job::{Fail, Tick},
+    track::{Piece, Track},
+};
+use std::{ops::Range, sync::Arc};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Effect {
+    Volume {
+        db: f32,
+    },
+    FadeIn,
+    FadeOut,
+    Reverse,
+    Silence,
+    /// removes background noise from speech
+    Clean {
+        amount: f32,
+    },
+    /// shortens every pause to at most this many seconds
+    Pauses {
+        keep: f32,
+    },
+    /// brings the loudest sample to this level
+    Peak {
+        db: f32,
+    },
+    /// makes it sound as loud as this
+    Loudness {
+        lufs: f32,
+    },
+    Speed {
+        times: f32,
+        keep_pitch: bool,
+    },
+    Pitch {
+        steps: f32,
+    },
+    Tone {
+        low_cut: bool,
+        bass: f32,
+        voice: f32,
+        treble: f32,
+    },
+    Mono,
+}
+
+impl Effect {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Effect::Volume { .. } => "volume",
+            Effect::FadeIn => "fade in",
+            Effect::FadeOut => "fade out",
+            Effect::Reverse => "reverse",
+            Effect::Silence => "silence",
+            Effect::Clean { .. } => "clean voice",
+            Effect::Pauses { .. } => "shorten pauses",
+            Effect::Peak { .. } | Effect::Loudness { .. } => "even out loudness",
+            Effect::Speed { .. } => "speed",
+            Effect::Pitch { .. } => "pitch",
+            Effect::Tone { .. } => "tone",
+            Effect::Mono => "mix to mono",
+        }
+    }
+}
+
+/// the new track, and where the part that changed is now
+pub struct Done {
+    pub track: Track,
+    pub changed: Range<usize>,
+    /// something worth telling
+    pub note: Option<String>,
+}
+
+pub async fn apply(tick: &Tick, t: &Track, r: Range<usize>, e: Effect) -> Result<Done, Fail> {
+    if let Effect::Pauses { keep } = e {
+        let cuts = long_pauses(t, r.clone(), keep);
+        let gone: usize = cuts.iter().map(Range::len).sum();
+        return Ok(Done { track: t.remove_all(&cuts), changed: r.start..r.end - gone, note: None });
+    }
+    if e == Effect::Silence {
+        let quiet = Track::silence(t.rate, t.channels, r.len());
+        return Ok(Done { track: t.replace(r.clone(), &quiet), changed: r, note: None });
+    }
+    // a little more than asked for is worked on, so that the edges can be blended
+    let extra = t.rate as usize / 100;
+    let wide = r.start.saturating_sub(extra)..(r.end + extra).min(t.len());
+    let (lead, len) = (r.start - wide.start, r.len());
+    let mut out = Builder::new(t.rate, t.channels, t.tight());
+    let to = &mut out;
+    let mut scale = 1.0f64;
+    let mut note = None;
+    match e {
+        Effect::Volume { db } => blocks(tick, t, wide, to, |x, _| gain(x, power(db))).await?,
+        Effect::FadeIn | Effect::FadeOut => {
+            let fade = |x: &mut [Vec<f32>], at: usize| {
+                for c in x {
+                    for (i, s) in c.iter_mut().enumerate() {
+                        let p = (((at + i) as f64 - lead as f64) / len.max(1) as f64).clamp(0.0, 1.0) as f32;
+                        let p = if e == Effect::FadeIn { p } else { 1.0 - p };
+                        *s *= (p * std::f32::consts::FRAC_PI_2).sin().powi(2);
+                    }
+                }
+            };
+            blocks(tick, t, wide, to, fade).await?
+        }
+        Effect::Reverse => {
+            blocks(tick, t, wide.start..r.start, to, |_, _| ()).await?;
+            for end in (r.start + 1..=r.end).rev().step_by(BLOCK) {
+                let mut x = t.render(end.saturating_sub(BLOCK).max(r.start)..end);
+                x.iter_mut().for_each(|c| c.reverse());
+                x.iter().enumerate().for_each(|(c, x)| to.push(c, x));
+                tick.at((r.end - end) as f32 / len as f32).await?;
+            }
+            blocks(tick, t, r.end..wide.end, to, |_, _| ()).await?;
+        }
+        Effect::Clean { amount } => dsp::clean(tick, t, wide, amount, to).await?,
+        Effect::Peak { db } => {
+            let mut p = 0f32;
+            for at in r.clone().step_by(BLOCK) {
+                p = p.max(dsp::peak(&t.render(at..(at + BLOCK).min(r.end))));
+                tick.at(0.4 * (at - r.start) as f32 / len as f32).await?;
+            }
+            let g = if p > 0.0 { power(db) / p } else { 1.0 };
+            blocks(&tick.part(0.4, 1.0), t, wide, to, |x, _| gain(x, g)).await?
+        }
+        Effect::Loudness { lufs } => {
+            let now = dsp::loudness(&tick.part(0.0, 0.5), t, r.clone()).await?;
+            let g = now.map_or(1.0, |now| power(lufs - now as f32));
+            note = now.map(|now| format!("was {now:.1} lufs, now {lufs:.0}"));
+            let mut limiter = dsp::Limiter::new(t.rate, 0.891);
+            for at in wide.clone().step_by(BLOCK) {
+                let n = BLOCK.min(wide.end - at);
+                let mut x = t.render(at..(at + n + limiter.ahead).min(wide.end));
+                gain(&mut x, g);
+                limiter.run(&mut x, n);
+                x.iter().enumerate().for_each(|(c, x)| to.push(c, &x[..n]));
+                tick.at(0.5 + 0.5 * (at - wide.start) as f32 / wide.len() as f32).await?;
+            }
+        }
+        Effect::Speed { times, keep_pitch } => {
+            scale = 1.0 / times as f64;
+            if keep_pitch {
+                dsp::stretch(tick, t, wide, times as f64, to).await?
+            } else {
+                dsp::resample(tick, t, wide, t.rate as f64 * times as f64, t.rate as f64, to).await?
+            }
+        }
+        Effect::Pitch { steps } => {
+            // first longer or shorter, then faster or slower, until it is as long as before
+            let up = 2f64.powf(steps as f64 / 12.0);
+            let n = wide.len();
+            let mut long = Builder::new(t.rate, t.channels, t.tight());
+            dsp::stretch(&tick.part(0.0, 0.6), t, wide, 1.0 / up, &mut long).await?;
+            let long = Track::from_source(long.finish());
+            dsp::resample(&tick.part(0.6, 1.0), &long, 0..long.len(), t.rate as f64 * up, t.rate as f64, to).await?;
+            let missing = vec![0.0; n.saturating_sub(to.len())];
+            (0..t.channels).for_each(|c| to.push(c, &missing));
+        }
+        Effect::Tone { low_cut, bass, voice, treble } => {
+            let mut filters: Vec<Vec<Biquad>> = (0..t.channels)
+                .map(|_| {
+                    let mut f = vec![];
+                    if low_cut {
+                        // two in a row make it steep
+                        f.extend([Biquad::low_cut(t.rate, 85.0, 0.541), Biquad::low_cut(t.rate, 85.0, 1.307)]);
+                    }
+                    f.extend((bass != 0.0).then(|| Biquad::low_shelf(t.rate, 180.0, bass)));
+                    f.extend((voice != 0.0).then(|| Biquad::bell(t.rate, 2200.0, 0.7, voice)));
+                    f.extend((treble != 0.0).then(|| Biquad::high_shelf(t.rate, 6000.0, treble)));
+                    f
+                })
+                .collect();
+            let filter = |x: &mut [Vec<f32>], _| x.iter_mut().zip(&mut filters).for_each(|(c, f)| f.iter_mut().for_each(|f| f.run(c)));
+            blocks(tick, t, wide, to, filter).await?
+        }
+        Effect::Mono => {
+            // one side is often empty in voice memos, so the louder side counts for more
+            let loud: Vec<f32> = (0..t.channels).map(|c| t.overview(c, wide.clone()).rms().powi(2)).collect();
+            let all = loud.iter().sum::<f32>().max(1e-12);
+            let mix = |x: &mut [Vec<f32>], _| {
+                let mix: Vec<f32> = (0..x[0].len()).map(|i| x.iter().zip(&loud).map(|(c, p)| c[i] * p / all).sum()).collect();
+                x.iter_mut().for_each(|c| c.clone_from(&mix));
+            };
+            blocks(tick, t, wide, to, mix).await?
+        }
+        Effect::Pauses { .. } | Effect::Silence => unreachable!(),
+    }
+    let (from, len) = ((lead as f64 * scale).round() as usize, (len as f64 * scale).round() as usize);
+    let src = out.finish();
+    let len = len.min(src.len() - from.min(src.len()));
+    let new = Track::new(t.rate, t.channels, vec![Piece { src: Some(Arc::new(src)), from, len }]);
+    Ok(Done { track: t.replace(r.clone(), &new), changed: r.start..r.start + new.len(), note })
+}
+
+fn power(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+fn gain(x: &mut [Vec<f32>], g: f32) {
+    x.iter_mut().flatten().for_each(|s| *s *= g);
+}
+
+/// goes through a range block by block. `f` changes each one and is told where it starts.
+async fn blocks(tick: &Tick, t: &Track, r: Range<usize>, out: &mut Builder, mut f: impl FnMut(&mut [Vec<f32>], usize)) -> Result<(), Fail> {
+    for at in r.clone().step_by(BLOCK) {
+        let mut x = t.render(at..(at + BLOCK).min(r.end));
+        f(&mut x, at - r.start);
+        x.iter().enumerate().for_each(|(c, x)| out.push(c, x));
+        tick.at((at - r.start) as f32 / r.len() as f32).await?;
+    }
+    Ok(())
+}
+
+/// makes a clip fit the track it is pasted into
+pub async fn fit(tick: &Tick, mut clip: Track, rate: u32, channels: usize) -> Result<Track, Fail> {
+    if clip.channels != channels {
+        let mut out = Builder::new(clip.rate, channels, clip.tight());
+        for at in (0..clip.len()).step_by(BLOCK) {
+            let x = clip.render(at..(at + BLOCK).min(clip.len()));
+            let mix: Vec<f32> = (0..x[0].len()).map(|i| x.iter().map(|c| c[i]).sum::<f32>() / x.len() as f32).collect();
+            (0..channels).for_each(|c| out.push(c, &mix));
+            tick.at(0.3 * at as f32 / clip.len() as f32).await?;
+        }
+        clip = Track::from_source(out.finish());
+    }
+    if clip.rate != rate {
+        let mut out = Builder::new(rate, channels, clip.tight());
+        dsp::resample(&tick.part(0.3, 1.0), &clip, 0..clip.len(), clip.rate as f64, rate as f64, &mut out).await?;
+        clip = Track::from_source(out.finish());
+    }
+    Ok(clip)
+}
+
+/// the parts of `r` where nobody is talking. what counts as quiet depends on the recording:
+/// it is measured against its own noise and its own voice.
+pub fn pauses(t: &Track, r: Range<usize>) -> Vec<Range<usize>> {
+    let step = BIN.max(t.rate as usize / 100);
+    let n = r.len() / step;
+    if n < 8 {
+        return vec![];
+    }
+    let level: Vec<f32> = (0..n)
+        .map(|i| {
+            let at = r.start + i * step;
+            let p = (0..t.channels).map(|c| t.overview(c, at..at + step).rms()).fold(0.0, f32::max);
+            20.0 * p.max(1e-5).log10()
+        })
+        .collect();
+    let mut sorted = level.clone();
+    sorted.sort_by(f32::total_cmp);
+    let (floor, voice) = (sorted[n / 12], sorted[n - 1 - n / 12]);
+    if voice - floor < 6.0 {
+        return vec![];
+    }
+    let line = (floor + (voice - floor) * 0.42).max(floor + 3.0);
+    // leave a bit of room around words, more after them because they ring out
+    let (before, after) = (t.rate as usize * 6 / 100 / step + 1, t.rate as usize * 9 / 100 / step + 1);
+    let shortest = t.rate as usize * 22 / 100 / step;
+    let mut out = vec![];
+    let mut i = 0;
+    while i < n {
+        if level[i] > line {
+            i += 1;
+            continue;
+        }
+        let begin = i;
+        // a click inside of a pause does not end it
+        while i < n && (level[i] <= line || level[i..(i + 4).min(n)].iter().any(|&l| l <= line)) {
+            i += 1;
+        }
+        let a = if begin == 0 { 0 } else { begin + after };
+        let b = if i == n { n } else { i.saturating_sub(before) };
+        if b > a && b - a >= shortest.min(12) && i - begin >= shortest {
+            out.push(r.start + a * step..if i == n { r.end } else { r.start + b * step });
+        }
+    }
+    out
+}
+
+/// what has to go so that no pause is longer than `keep` seconds
+pub fn long_pauses(t: &Track, r: Range<usize>, keep: f32) -> Vec<Range<usize>> {
+    let keep = (keep * t.rate as f32) as usize;
+    pauses(t, r)
+        .into_iter()
+        .filter(|p| p.len() > keep + t.rate as usize / 50)
+        .map(|p| p.start + keep / 2..p.end - (keep - keep / 2))
+        .collect()
+}
+
+/// the phrase around a position, or the pause if that is what is there
+pub fn phrase(t: &Track, at: usize) -> Range<usize> {
+    // looking at half a minute around the spot is enough, and keeps it quick
+    let near = t.rate as usize * 15;
+    let r = at.saturating_sub(near)..(at + near).min(t.len());
+    let gaps = pauses(t, r.clone());
+    if let Some(p) = gaps.iter().find(|p| p.contains(&at)) {
+        return p.clone();
+    }
+    let a = gaps.iter().rev().find(|p| p.end <= at).map_or(r.start, |p| p.end);
+    let b = gaps.iter().find(|p| p.start > at).map_or(r.end, |p| p.start);
+    a..b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{audio::Source, job::wait};
+
+    const RATE: usize = 44_100;
+
+    /// three words with hissing pauses of 1.2 and 0.8 seconds
+    fn talk() -> Track {
+        let mut x = vec![0.0f32; RATE * 5];
+        for (from, to) in [(0.4, 1.0), (2.2, 3.0), (3.8, 4.6)] {
+            let (from, to) = ((from * RATE as f32) as usize, (to * RATE as f32) as usize);
+            for (i, s) in x[from..to].iter_mut().enumerate() {
+                *s = (i as f32 * 0.03).sin() * 0.4;
+            }
+        }
+        let mut seed = 9u32;
+        for s in &mut x {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *s += (seed as f32 / u32::MAX as f32 - 0.5) * 0.02;
+        }
+        Track::from_source(Source::new(RATE as u32, vec![x]))
+    }
+
+    fn secs(r: &Range<usize>) -> (f32, f32) {
+        (r.start as f32 / RATE as f32, r.end as f32 / RATE as f32)
+    }
+
+    #[test]
+    fn finds_pauses_between_words() {
+        let t = talk();
+        let p = pauses(&t, 0..t.len());
+        assert_eq!(p.len(), 4, "{:?}", p.iter().map(secs).collect::<Vec<_>>());
+        let (a, b) = secs(&p[1]);
+        assert!((1.0..1.25).contains(&a) && (2.0..2.2).contains(&b), "{a} {b}");
+    }
+
+    #[test]
+    fn a_double_click_takes_one_word() {
+        let t = talk();
+        let (a, b) = secs(&phrase(&t, RATE * 26 / 10));
+        assert!((2.0..2.2).contains(&a) && (3.0..3.25).contains(&b), "{a} {b}");
+    }
+
+    #[test]
+    fn long_pauses_shrink_and_words_stay() {
+        let t = talk();
+        let d = wait(apply(&Tick::quiet(), &t, 0..t.len(), Effect::Pauses { keep: 0.3 })).unwrap();
+        assert!(d.track.seconds() < 4.1, "{}", d.track.seconds());
+        assert!(long_pauses(&d.track, 0..d.track.len(), 0.35).is_empty());
+        let sum = |t: &Track| t.render(0..t.len())[0].iter().map(|s| s.abs()).sum::<f32>();
+        assert!(sum(&d.track) > sum(&t) * 0.98);
+    }
+
+    #[test]
+    fn effects_only_touch_the_selection() {
+        let t = talk();
+        let r = RATE..RATE * 3;
+        let before = &t.render(0..t.len())[0];
+        for e in [
+            Effect::Volume { db: -6.0 },
+            Effect::FadeIn,
+            Effect::FadeOut,
+            Effect::Reverse,
+            Effect::Silence,
+            Effect::Clean { amount: 1.0 },
+            Effect::Peak { db: -1.0 },
+            Effect::Loudness { lufs: -16.0 },
+            Effect::Pitch { steps: 3.0 },
+            Effect::Tone { low_cut: true, bass: 3.0, voice: 2.0, treble: -4.0 },
+            Effect::Mono,
+        ] {
+            let d = wait(apply(&Tick::quiet(), &t, r.clone(), e)).unwrap();
+            let after = &d.track.render(0..d.track.len())[0];
+            assert_eq!(after.len(), before.len(), "{e:?}");
+            assert_eq!(after[..r.start - 200], before[..r.start - 200], "{e:?}");
+            assert_eq!(after[r.end + 200..], before[r.end + 200..], "{e:?}");
+        }
+    }
+
+    #[test]
+    fn speed_changes_the_length() {
+        let t = talk();
+        for keep_pitch in [true, false] {
+            let d = wait(apply(&Tick::quiet(), &t, RATE..RATE * 3, Effect::Speed { times: 2.0, keep_pitch })).unwrap();
+            assert_eq!(d.changed.len(), RATE);
+            assert_eq!(d.track.len(), t.len() - RATE);
+        }
+    }
+
+    #[test]
+    fn loudness_lands_where_it_should() {
+        let t = talk();
+        let d = wait(apply(&Tick::quiet(), &t, 0..t.len(), Effect::Loudness { lufs: -18.0 })).unwrap();
+        let now = wait(dsp::loudness(&Tick::quiet(), &d.track, 0..d.track.len())).unwrap().unwrap();
+        assert!((now + 18.0).abs() < 0.3, "{now}");
+    }
+}
