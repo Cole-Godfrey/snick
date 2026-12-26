@@ -5,6 +5,17 @@ mkdir -p pictures
 rm -rf /tmp/try && mkdir /tmp/try
 look() { screencapture -x "pictures/mac-$1.png"; }
 press() { osascript -e "tell application \"System Events\" to $1"; sleep 2; }
+# until the dialog of the system is there
+dialog() {
+  for _ in {1..60}; do
+    if [ "$(osascript -e 'tell application "System Events" to exists sheet 1 of window 1 of process "snick"')" = true ]; then
+      sleep 2
+      return
+    fi
+    sleep 0.5
+  done
+  echo "no dialog came up"
+}
 
 "$1" assets/moon.opus & app=$!
 sleep 6
@@ -18,6 +29,7 @@ look 4-recorded
 press 'keystroke return'
 press 'keystroke "s" using command down'
 press 'keystroke return'
+dialog
 look 5-save-dialog
 # the slash opens a field for the rest
 press 'keystroke "/"'
@@ -28,6 +40,7 @@ press 'keystroke return'
 look 7-saved
 ls -la /tmp/try
 press 'keystroke "o" using command down'
+dialog
 press 'keystroke "/"'
 press 'keystroke "tmp/try/moon.opus"'
 press 'keystroke return'
