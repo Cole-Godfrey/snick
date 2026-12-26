@@ -9,6 +9,15 @@ fn main() -> eframe::Result {
         println!("snick {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // smooth edges need a real graphics card, but everything else works without one
+    match start(4, arg.clone()) {
+        Err(eframe::Error::NoGlutinConfigs(..)) => start(0, arg),
+        r => r,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start(samples: u16, file: Option<std::ffi::OsString>) -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -16,7 +25,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([420.0, 420.0])
             .with_app_id("snick")
             .with_icon(icon),
-        multisampling: 4,
+        multisampling: samples,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -26,8 +35,8 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             let mut app = App::new(&cc.egui_ctx);
             app.restore(&cc.egui_ctx, cc.storage);
-            if let Some(a) = arg {
-                app.load(&cc.egui_ctx, snick::platform::Input::Path(a.into()));
+            if let Some(f) = file {
+                app.load(&cc.egui_ctx, snick::platform::Input::Path(f.into()));
             }
             Ok(Box::new(app))
         }),
