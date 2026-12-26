@@ -1,5 +1,6 @@
 name: try
-# starts the window on linux and takes pictures of it, and builds the arch package
+# starts the window on linux and takes pictures of it, builds the arch package,
+# and uses the site in chrome, firefox and safari's engine
 on: workflow_dispatch
 
 permissions:
@@ -60,3 +61,19 @@ jobs:
           su me -c 'cd && curl -sSfO https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/package/PKGBUILD && makepkg -si --noconfirm'
           snick --version
           pacman -Ql snick-git
+
+  browsers:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: npm install --no-save playwright && npx playwright install --with-deps
+      - run: node tests/browsers.mjs https://cole-godfrey.github.io/snick/
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: browsers-${{ matrix.os }}
+          path: pictures

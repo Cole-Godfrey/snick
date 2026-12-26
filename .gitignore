@@ -2,3 +2,5 @@
 /dist
 /mailbox.md
 .DS_Store
+/node_modules
+/pictures
