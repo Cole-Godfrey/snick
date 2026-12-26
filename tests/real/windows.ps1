@@ -33,7 +33,7 @@ if ($name -eq "windows") {
   look 6-saved
   ls C:\try
   press "^o"
-  # it is still in the same folder
+  press "C:\try{ENTER}"
   press "saved.opus"
   look 7-open-dialog
   press "{ENTER}"

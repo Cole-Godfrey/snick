@@ -13,14 +13,15 @@ if [ "$on" = wayland ]; then
   sleep 3
   WAYLAND_DISPLAY=$(basename "$(ls "$XDG_RUNTIME_DIR"/wayland-? | head -1)")
   export WAYLAND_DISPLAY XDG_CURRENT_DESKTOP=sway
-  press() { [ "$1" = ctrl ] && wtype -M ctrl -k "$2" -m ctrl || wtype -k "$1"; sleep 2; }
-  write() { wtype -d 20 "$1"; sleep 1; }
+  # the window needs a moment to get to know a new keyboard
+  press() { [ "$1" = ctrl ] && wtype -s 400 -M ctrl -k "$2" -m ctrl -s 100 || wtype -s 400 -k "$1" -s 100; sleep 2; }
+  write() { wtype -s 400 -d 30 "$1"; sleep 1; }
   look() { grim "pictures/$on-$1.png"; }
 else
   openbox 2> /dev/null &
   export XDG_CURRENT_DESKTOP=openbox
   press() { xdotool key "$(echo "$*" | tr ' ' +)"; sleep 2; }
-  write() { xdotool type --delay 20 "$1"; sleep 1; }
+  write() { xdotool type --delay 30 "$1"; sleep 1; }
   look() { import -window root "pictures/$on-$1.png"; }
 fi
 
@@ -59,6 +60,7 @@ python3 -c 'import array; a = array.array("h", open("/tmp/try/heard.raw", "rb").
 
 press ctrl s
 press Return
+sleep 2
 look 5-save-dialog
 press ctrl a
 write /tmp/try/saved.mp3
@@ -67,7 +69,10 @@ look 6-saved
 file /tmp/try/saved.mp3
 
 press ctrl o
-write /tmp/try/voice.wav
+sleep 1
+# the slash opens a field for the rest
+write /
+write tmp/try/voice.wav
 look 7-open-dialog
 press Return
 look 8-opened

@@ -266,18 +266,13 @@ impl App {
 
     /// brings back the colours that were picked last time
     pub fn restore(&mut self, ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) {
-        let want = storage.and_then(|s| s.get_string("colours"));
-        if want.is_some_and(|w| w != self.colours()) {
-            self.act(ctx, Act::Theme);
-        }
-    }
-
-    fn colours(&self) -> &'static str {
-        match (self.follow, self.theme.dark) {
-            (true, _) => "desktop",
-            (_, true) => "dark",
-            _ => "light",
-        }
+        self.theme = match storage.and_then(|s| s.get_string("colours")).as_deref() {
+            Some("dark") => theme::DARK,
+            Some("light") => theme::LIGHT,
+            _ => return,
+        };
+        self.follow = false;
+        self.theme.apply(ctx);
     }
 
     pub fn load(&mut self, ctx: &egui::Context, input: Input) {
@@ -496,7 +491,7 @@ impl App {
                 if self.export.name.is_empty() {
                     self.export.name = d.stem().to_string();
                 }
-                self.export.only_sel = d.sel.is_some();
+                self.export.only_sel = false;
                 self.export.open = true;
             }
             Act::SelectAll => d.select(0, d.track.len()),
@@ -1594,7 +1589,14 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string("colours", self.colours().into());
+        let colours = match self.theme.dark {
+            // nobody picked these
+            _ if self.follow => "",
+            true if self.desktop.is_none() => "",
+            true => "dark",
+            false => "light",
+        };
+        storage.set_string("colours", colours.into());
     }
 
     #[cfg(target_arch = "wasm32")]

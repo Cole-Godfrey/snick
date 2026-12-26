@@ -200,6 +200,46 @@ fn fits_a_small_window() {
     }
 }
 
+#[derive(Default)]
+struct Stored(std::collections::HashMap<String, String>);
+
+impl eframe::Storage for Stored {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.into(), value);
+    }
+    fn remove_string(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn the_picked_colours_come_back() {
+    let mut stored = Stored::default();
+    let start = |stored: &Stored| {
+        let mut t = Test::new();
+        let ctx = t.0.ctx.clone();
+        t.0.state_mut().as_mut().unwrap().restore(&ctx, Some(stored));
+        t.wait();
+        t
+    };
+    let mut t = start(&stored);
+    let first = t.app().theme;
+    t.click("light colours");
+    let picked = t.app().theme;
+    assert_ne!(first, picked);
+    eframe::App::save(t.0.state_mut().as_mut().unwrap(), &mut stored);
+
+    let mut t = start(&stored);
+    assert_eq!(t.app().theme, picked);
+    t.click("dark colours");
+    eframe::App::save(t.0.state_mut().as_mut().unwrap(), &mut stored);
+    assert_eq!(start(&stored).app().theme, first);
+}
+
 /// the colours are ours, whatever the computer is set to
 #[test]
 fn a_light_desktop_does_not_mix_with_dark_colours() {

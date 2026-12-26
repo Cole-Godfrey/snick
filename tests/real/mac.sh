@@ -19,16 +19,17 @@ press 'keystroke return'
 press 'keystroke "s" using command down'
 press 'keystroke return'
 look 5-save-dialog
-press 'keystroke "g" using {command down, shift down}'
-press 'keystroke "/tmp/try"'
+# the slash opens a field for the rest
+press 'keystroke "/"'
+press 'keystroke "tmp/try"'
 press 'keystroke return'
 look 6-save-there
 press 'keystroke return'
 look 7-saved
 ls -la /tmp/try
 press 'keystroke "o" using command down'
-press 'keystroke "g" using {command down, shift down}'
-press 'keystroke "/tmp/try/moon.opus"'
+press 'keystroke "/"'
+press 'keystroke "tmp/try/moon.opus"'
 press 'keystroke return'
 look 8-open-dialog
 press 'keystroke return'
