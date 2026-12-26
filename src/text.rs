@@ -126,7 +126,7 @@ impl Text {
                     w::choose(ui, t, &mut self.choice.english, &[(true, "english"), (false, "another language")]);
                     w::choose(ui, t, &mut self.choice.careful, &[(false, "quick"), (true, "more exact")]);
                     if !platform::has_model(self.choice) {
-                        let mb = self.choice.size() / 1_000_000;
+                        let mb = self.choice.mb();
                         let text = format!("this needs a speech model, which comes from hugging face once ({mb} mb). what you opened stays on this computer.");
                         ui.label(RichText::new(text).size(12.0).color(t.faint));
                     }
@@ -186,7 +186,11 @@ impl Text {
                         true => "tap a word to go there, hold and drag to select",
                         false => "click a word to go there, drag to select",
                     };
-                    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(t.faint)).truncate());
+                    let wide = ui.painter().layout_no_wrap(text.into(), FontId::proportional(12.0), t.faint).size().x;
+                    // half of it next to the button wouldn't help
+                    if self.page.ums == 0 || wide <= ui.available_width() {
+                        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(t.faint)).truncate());
+                    }
                 });
                 return;
             };
@@ -197,7 +201,7 @@ impl Text {
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                let mb = self.choice.size() as f32 / 1e6;
+                let mb = self.choice.mb() as f32;
                 let text = if l.ready { "listening".into() } else { format!("getting the speech model, {:.0} of {mb:.0} mb", done * mb) };
                 ui.label(RichText::new(text).size(12.0).color(t.soft));
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(20.0), 4.0), Sense::hover());

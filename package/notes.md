@@ -1,8 +1,8 @@
-it can write down what's said now, and when you delete words from that text they're gone from the sound. if it's a video, they're gone from the picture too. the text can also be saved, as subtitles (srt or vtt) or plain.
+it can write down what's said now, and when you delete words from that text they're gone from the sound. one click cuts out all the ums it found. if it's a video, the picture is cut along. the text can also be saved, as subtitles (srt or vtt) or plain.
 
 this is done by [whisper](https://github.com/openai/whisper), a speech model by openai. it runs on your computer, in the browser too. the first time, snick gets the model from hugging face (60 mb, or 190 mb for the more exact one). after that, an hour of talking takes about a minute on my mac.
 
-it works from a terminal as well, for example `snick talk.mp4 -o talk.srt --english`.
+it works from a terminal as well, for example `snick talk.mp4 -o short.mp4 --ums --english` or `snick talk.mp4 -o talk.srt --english`.
 
 | | |
 | --- | --- |

@@ -46,6 +46,10 @@ impl Choice {
             (false, true) => 190_085_487,
         }
     }
+
+    pub fn mb(self) -> u64 {
+        (self.size() + 500_000) / 1_000_000
+    }
 }
 
 pub enum News {

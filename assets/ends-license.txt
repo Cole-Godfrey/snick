@@ -1,0 +1,9 @@
+the weights in ends.bin were trained on parts of these recordings:
+
+librispeech, by vassil panayotov, guoguo chen, daniel povey and sanjeev khudanpur
+https://www.openslr.org/12
+
+the ami meeting corpus
+https://groups.inf.ed.ac.uk/ami/corpus/
+
+both are licensed under cc by 4.0, https://creativecommons.org/licenses/by/4.0/

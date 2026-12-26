@@ -59,6 +59,8 @@ pub const ENGLISH: usize = 0;
 /// the writer believes that this was said before. without it, it leaves out most ums and most of what people say twice.
 const BEFORE: &str = " Uh, yeah, so, um, I- I was, uh, I was thinking, um, like, you know, the- the thing is, uh, what if, um, we, uh, do it again? \
                       Hmm, um, okay. Uh, right. Yeah, yeah.";
+/// but when words are missing for more steps than this, it goes without
+const MISLED: usize = 300;
 
 /// everything that can be written: words, pieces of words, and signs that are no text
 struct Pieces {
@@ -427,43 +429,73 @@ impl Model {
         self.closely(tick, sound, language, 3).await
     }
 
-    /// sometimes the writer leaves out a sentence. then it listens to what is before and after a pause there on their own.
+    /// sometimes the writer leaves out a sentence. then this listens to what is before and after a pause there on their own.
+    /// if a lot is missing or that didn't help, the writer was misled by what it believes was said before, so it goes without.
     async fn closely(&self, tick: &Tick, sound: &[f32], language: &mut Option<usize>, deep: usize) -> Result<Vec<Word>, Fail> {
-        let (words, ends) = self.once(tick, sound, language).await?;
-        let Some(cut) = hole(&words, &ends).filter(|_| deep > 0) else { return Ok(words) };
-        let (before, after) = sound.split_at(cut * 2 * HOP);
-        let quiet = tick.part(0.0, 0.0);
-        let mut more = Box::pin(self.closely(&quiet, before, language, deep - 1)).await?;
-        let rest = Box::pin(self.closely(&quiet, after, language, deep - 1)).await?;
-        let ago = cut as f64 * STEP;
-        more.extend(rest.into_iter().map(|w| Word { from: w.from + ago, to: w.to + ago, ..w }));
-        Ok(if more.len() > words.len() { more } else { words })
-    }
-
-    /// the words, and what `when` needs to know about every step
-    async fn once(&self, tick: &Tick, sound: &[f32], language: &mut Option<usize>) -> Result<(Vec<Word>, Vec<f32>), Fail> {
-        let s = &self.pieces;
         let steps = sound.len() / HOP / 2;
         if steps == 0 || steps > STEPS {
-            return Ok(Default::default());
+            return Ok(vec![]);
         }
         let mut heard = self.hear(tick, sound).await?;
         let mut memory = self.remember(tick, &heard).await?;
-        let mut begin = vec![s.start];
-        if s.languages > 0 {
-            if language.is_none() {
-                let score = self.words.run(&self.follow(&mut memory, &begin, &mut |_, _, _| ()));
-                *language = Some(best(score[s.language..][..s.languages].iter().copied()));
+        heard.truncate(steps * self.wide);
+        let ends = self.ends.run(&heard);
+        let s = &self.pieces;
+        if s.languages > 0 && language.is_none() {
+            let score = self.words.run(&self.follow(&mut memory, &[s.start], &mut |_, _, _| ()));
+            *language = Some(best(score[s.language..][..s.languages].iter().copied()));
+        }
+        let spoken = language.unwrap_or(ENGLISH);
+        let mut words = self.write(tick, &mut memory, spoken, if spoken == ENGLISH { BEFORE } else { "" }, &ends).await?;
+        let mut missing = hole(&words, &ends);
+        let mut believes = spoken == ENGLISH;
+        if believes && missing.as_ref().is_some_and(|m| m.len() > MISLED || words.is_empty()) {
+            words = self.patch(tick, &mut memory, &ends, words).await?;
+            missing = hole(&words, &ends);
+            believes = false;
+        }
+        tick.add(0.25);
+        if let Some(cut) = missing.filter(|_| deep > 0 && !words.is_empty()).and_then(|m| pause_near(&m, &ends)) {
+            let (before, after) = sound.split_at(cut * 2 * HOP);
+            let quiet = tick.part(0.0, 0.0);
+            let mut more = Box::pin(self.closely(&quiet, before, language, deep - 1)).await?;
+            let rest = Box::pin(self.closely(&quiet, after, language, deep - 1)).await?;
+            let ago = cut as f64 * STEP;
+            more.extend(rest.into_iter().map(|w| Word { from: w.from + ago, to: w.to + ago, ..w }));
+            if more.len() > words.len() {
+                words = more;
             }
-            begin.extend([s.language + language.unwrap_or(0), s.transcribe]);
+        }
+        if believes && hole(&words, &ends).is_some() {
+            words = self.patch(tick, &mut memory, &ends, words).await?;
+        }
+        Ok(words)
+    }
+
+    /// writes everything down again without believing that something was said before, and takes what is missing from there
+    async fn patch(&self, tick: &Tick, memory: &mut Memory, ends: &[f32], mut words: Vec<Word>) -> Result<Vec<Word>, Fail> {
+        let other = self.write(tick, memory, ENGLISH, "", ends).await?;
+        while let Some(missing) = hole(&words, ends) {
+            let filled = fill(&words, &other, &missing);
+            if filled.len() <= words.len() {
+                break;
+            }
+            words = filled;
+        }
+        Ok(words)
+    }
+
+    /// `ends` is what `when` needs to know about every step
+    async fn write(&self, tick: &Tick, memory: &mut Memory, language: usize, before: &str, ends: &[f32]) -> Result<Vec<Word>, Fail> {
+        let s = &self.pieces;
+        let steps = ends.len() / 3;
+        let mut begin = if before.is_empty() { vec![] } else { [vec![s.past], s.find(before)].concat() };
+        let head = begin.len();
+        begin.push(s.start);
+        if s.languages > 0 {
+            begin.extend([s.language + language, s.transcribe]);
         }
         begin.push(s.no_times);
-        let mut head = 0;
-        if language.unwrap_or(ENGLISH) == ENGLISH {
-            let before = [vec![s.past], s.find(BEFORE)].concat();
-            head = before.len();
-            begin.splice(0..0, before);
-        }
 
         let mut good: Option<(f32, Vec<usize>, Vec<Vec<f32>>)> = None;
         let mut random = 1u32;
@@ -476,7 +508,7 @@ impl Model {
                     looks[k].extend(look.as_chunks::<STEPS>().0.iter().flat_map(|r| &r[..steps]));
                 }
             };
-            let thought = self.follow(&mut memory, &begin, &mut watch);
+            let thought = self.follow(memory, &begin, &mut watch);
             let mut first = self.words.run(&thought[head * self.wide..][..self.wide]);
             chances(&mut first);
             let mut last = thought[thought.len() - self.wide..].to_vec();
@@ -505,7 +537,7 @@ impl Model {
                     break;
                 }
                 text.push(pick);
-                last = self.follow(&mut memory, &[pick], &mut watch);
+                last = self.follow(memory, &[pick], &mut watch);
                 tick.rest().await?;
             }
             let score = sum / (text.len() + 1) as f32;
@@ -521,13 +553,10 @@ impl Model {
                 }
             }
         }
-        tick.add(0.25);
-        heard.truncate(steps * self.wide);
-        let ends = self.ends.run(&heard);
-        let Some((_, text, looks)) = good else { return Ok((vec![], ends)) };
-        let words = s.words(&text, language.unwrap_or(0));
-        let times = when(&words, &pointed(&looks, steps), &ends);
-        Ok((words.into_iter().zip(times).map(|((text, _), (from, to))| Word { text, from, to }).collect(), ends))
+        let Some((_, text, looks)) = good else { return Ok(vec![]) };
+        let words = s.words(&text, language);
+        let times = when(&words, &pointed(&looks, steps), ends);
+        Ok(words.into_iter().zip(times).map(|((text, _), (from, to))| Word { text, from, to }).collect())
     }
 }
 
@@ -649,8 +678,8 @@ fn when(words: &[(String, usize)], look: &[f32], ends: &[f32]) -> Vec<(f64, f64)
     out
 }
 
-/// a pause next to where somebody talks for longer than the words there can take
-fn hole(words: &[Word], ends: &[f32]) -> Option<usize> {
+/// where somebody talks for longer than the words there can take
+fn hole(words: &[Word], ends: &[f32]) -> Option<Range<usize>> {
     let ends = ends.as_chunks::<3>().0;
     let steps = ends.len();
     let step = |secs: f64| ((secs / STEP).round() as usize).min(steps);
@@ -665,12 +694,24 @@ fn hole(words: &[Word], ends: &[f32]) -> Option<usize> {
         worst = worst.max((talk(at, from).saturating_sub(35), at, from)).max((talk(from, to).saturating_sub(45 + 5 * letters), from, to));
         at = to;
     }
-    let (much, from, to) = worst;
-    // not too close to an end
-    let from = from.saturating_sub(75).max(50);
-    let to = (to + 75).min(steps.saturating_sub(50));
+    (worst.0 > 0).then_some(worst.1..worst.2)
+}
+
+/// the words, and in the hole those from another text
+fn fill(words: &[Word], other: &[Word], hole: &Range<usize>) -> Vec<Word> {
+    let hole = hole.start as f64 * STEP..hole.end as f64 * STEP;
+    let inside = |w: &&Word| hole.contains(&((w.from + w.to) / 2.0));
+    let at = words.partition_point(|w| w.from + w.to < 2.0 * hole.start);
+    let (before, after) = words.split_at(at);
+    before.iter().chain(other.iter().filter(inside)).chain(after.iter().filter(|w| !inside(w))).cloned().collect()
+}
+
+/// where it is most quiet in or next to a hole, but not too close to an end
+fn pause_near(hole: &Range<usize>, ends: &[f32]) -> Option<usize> {
+    let ends = ends.as_chunks::<3>().0;
     let loud = |t: &usize| ends[t - 10..=t + 10].iter().map(|e| e[2]).sum::<f32>();
-    (from..to).filter(|_| much > 0).min_by(|a, b| loud(a).total_cmp(&loud(b)))
+    let near = hole.start.saturating_sub(75).max(50)..(hole.end + 75).min(ends.len().saturating_sub(50));
+    near.min_by(|a, b| loud(a).total_cmp(&loud(b)))
 }
 
 impl Pieces {
@@ -882,7 +923,8 @@ impl Model {
 }
 
 /// weights that tell from what the listening half heard whether a word begins or ends, or somebody is talking at all. they are not
-/// part of whisper. i trained them on the dev-clean part of librispeech, where it is known when each word is said.
+/// part of whisper. i trained them on the dev-clean part of librispeech, where it is known when each word is said, and on ums from
+/// the ami meetings, because nobody says those while reading.
 fn ends(wide: usize, many: bool) -> Option<Mix> {
     const ALL: &[u8] = include_bytes!("../assets/ends.bin");
     let mut at = 0;
@@ -1051,20 +1093,28 @@ mod tests {
         let mut words: Vec<Word> = (0..8).map(|i| word(" word", 0.2 + i as f64 * 0.475, 0.2 + (i + 1) as f64 * 0.475)).collect();
         words.extend((0..5).map(|i| word(" word", 9.6 + i as f64 * 0.48, 9.6 + (i + 1) as f64 * 0.48)));
         // the middle one is missing, so it cuts in one of the pauses around it
-        let cut = hole(&words, &ends).unwrap();
+        let missing = hole(&words, &ends).unwrap();
+        let cut = pause_near(&missing, &ends).unwrap();
         assert!((200..=225).contains(&cut) || (450..=480).contains(&cut), "{cut}");
+        // another text has it
+        let other: Vec<Word> = (0..24).map(|i| word(" other", i as f64 / 2.0, (i + 1) as f64 / 2.0)).collect();
+        let filled = fill(&words, &other, &missing);
+        assert_eq!(hole(&filled, &ends), None);
+        assert_eq!(filled.iter().filter(|w| w.text == " word").count(), 13);
+        assert!(filled.is_sorted_by(|a, b| a.from < b.from));
         // or the words next to it are said to take as long
         words[7].to = 9.0;
-        assert!(hole(&words, &ends).is_some());
+        let filled = fill(&words, &other, &hole(&words, &ends).unwrap());
+        assert_eq!((hole(&filled, &ends), filled.iter().filter(|w| w.text == " word").count()), (None, 12));
         words[7].to = 4.0;
         words.splice(8..8, (0..9).map(|i| word(" word", 4.5 + i as f64 * 0.5, 5.0 + i as f64 * 0.5)));
         assert_eq!(hole(&words, &ends), None);
         // years take long to say
         words.splice(8..17, [word(" 1734", 4.5, 6.8), word(" 1735.", 6.8, 9.0)]);
         assert_eq!(hole(&words, &ends), None);
-        // nobody says anything, or there is hardly any sound
+        // nobody says anything, or it is too short to be cut
         assert_eq!(hole(&[], &[-4.0; 900]), None);
-        assert_eq!(hole(&[], &[4.0; 120]), None);
+        assert_eq!(pause_near(&hole(&[], &[4.0; 120]).unwrap(), &[4.0; 120]), None);
     }
 
     #[test]

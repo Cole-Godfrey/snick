@@ -116,7 +116,7 @@ fn say(what: &str) {
 
 fn listen(tick: &Tick, t: &Track, c: Choice, script: &mut Script) -> Result<(), Fail> {
     if !platform::has_model(c) {
-        say(&format!("getting a speech model from hugging face, {} mb", c.size() / 1_000_000));
+        say(&format!("getting a speech model from hugging face, {} mb", c.mb()));
     }
     let mut tell = |n| match n {
         News::Ready => say("listening"),

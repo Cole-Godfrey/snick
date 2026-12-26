@@ -4,7 +4,7 @@ a small audio editor for mac, linux, windows and the browser. you can [try it in
 
 it can write down what's said, and when you delete words from that text they're gone from the sound. one click cuts out every um. videos work too. their picture is cut along with the sound and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before.
 
-![an astronaut on the moon explains what he's about to drop. what he says gets written down, a sentence is deleted from the text and it's gone from the video, then the long pauses go too](.github/demo.webp)
+![an astronaut on the moon explains what he's about to drop. what he says gets written down, the ums and a sentence are deleted from the text and gone from the video, then the long pauses go too](.github/demo.webp)
 
 it's for when audacity is too much and the websites are full of ads. open a file, cut out what's wrong, make the voice clearer, save it.
 
@@ -64,11 +64,11 @@ snick short.mp4 -o short.srt --english
 
 this is done by [whisper](https://github.com/openai/whisper), a speech model by openai that knows 99 languages. it runs on your computer, in the browser too. the first time, snick gets the model from hugging face. there's a quick one (60 mb) and a more exact one (190 mb).
 
-an hour of talking takes about a minute on my mac, or three in the browser. in a [nasa podcast](https://www.nasa.gov/podcasts/houston-we-have-a-podcast/chapea-2-back-on-earth/) with five people, 95 of 100 words from the quick model were the same as in nasa's own transcript.
+an hour of talking takes about a minute on my mac, or three in the browser. in a [nasa podcast](https://www.nasa.gov/podcasts/houston-we-have-a-podcast/chapea-2-back-on-earth/) with five people, 95 of 100 words from the quick model were the same as in nasa's own transcript, and 97 from the more exact one.
 
-whisper likes to leave out ums. for english, snick makes it believe that the text before was full of them, and then it writes most of them down too. in that podcast it found 269, and cutting them made it almost two minutes shorter.
+whisper likes to leave out ums. for english, snick makes it believe that the text before was full of them, and then it writes most of them down too. in that podcast it found 267, and cutting them out made it 1 minute and 45 seconds shorter.
 
-whisper only knows roughly when a word was said, which isn't enough to cut there. so snick has a small part of its own that finds where words begin and end. in a test with 540 recordings of people reading it was off by 15 thousandths of a second on average.
+whisper only knows roughly when a word was said, which isn't enough to cut there. so snick has a small part of its own that finds where words begin and end. in a test with 540 recordings of people reading it was off by 18 thousandths of a second on average.
 
 ## cutting videos
 
@@ -80,10 +80,10 @@ mkv and webm files become an mp4 with the same picture when you save them. older
 
 ## how it works
 
-a file is read once and never changed after that. what you edit is a list of pieces that point into it, so a cut is a new list with one more piece, and undo is the old list. it's written in rust with [egui](https://github.com/emilk/egui), and the browser version is the same code. the voice cleaning is a rust version of [rnnoise](https://jmvalin.ca/demo/rnnoise/), a small neural network. whisper is written in rust here too, about 900 lines without any machine learning library, so it also runs in a browser tab.
+a file is read once and never changed after that. what you edit is a list of pieces that point into it, so a cut is a new list with one more piece, and undo is the old list. it's written in rust with [egui](https://github.com/emilk/egui), and the browser version is the same code. the voice cleaning is a rust version of [rnnoise](https://jmvalin.ca/demo/rnnoise/), a small neural network. whisper is written in rust here too, about 1000 lines without any machine learning library, so it also runs in a browser tab.
 
 to build it, run `cargo run --release`, or `trunk serve --release` for the browser.
 
 ## license
 
-mit. the parts it's made of are listed in `licenses.txt` in every download. the demo is david scott with a hammer and a feather on the moon in 1971, and the sample in the app is neil armstrong. both are from nasa. the part that finds where words begin and end learned that from [librispeech](https://www.openslr.org/12) (cc by 4.0).
+mit. the parts it's made of are listed in `licenses.txt` in every download. the demo is david scott with a hammer and a feather on the moon in 1971, and the sample in the app is neil armstrong. both are from nasa. the part that finds where words begin and end learned that from [librispeech](https://www.openslr.org/12), and where ums do from the [ami meetings](https://groups.inf.ed.ac.uk/ami/corpus/) (both cc by 4.0).
