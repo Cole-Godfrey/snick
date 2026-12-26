@@ -24,7 +24,7 @@ it's for when audacity is too much and the websites are full of ads. open a file
 - **clean voice** takes hiss, hum and traffic out of speech
 - **shorten pauses** marks what it's going to take out while you move the slider
 - **loudness** for podcasts (-16 lufs), music (-14) or tv (-23)
-- **videos** show their picture while you work, and it follows every cut. [how that works](#cutting-videos)
+- **videos** show their picture while you work, and it follows every cut. ones without sound can be cut too. [how that works](#cutting-videos)
 - volume, fades, silence, reverse, tone, pitch, and speed with or without changing the pitch
 - records from your microphone
 - colors show how high the sound is, from red for bass to turquoise for hiss. `s` shows the whole spectrum

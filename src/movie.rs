@@ -170,7 +170,13 @@ impl Film {
             }
             used * t.rate as f64 / self.len.max(1) as f64
         });
-        self.mark.1 as f64 * left + t.seconds() * Self::kbps(t.channels) as f64 * 125.0
+        let sound = if self.no_sound(t) { 0.0 } else { t.seconds() * Self::kbps(t.channels) as f64 * 125.0 };
+        self.mark.1 as f64 * left + sound
+    }
+
+    /// whether there was no sound, and none was added
+    pub fn no_sound(&self, t: &Track) -> bool {
+        self.movie.silent && (0..t.channels).map(|c| t.overview(c, 0..t.len())).all(|b| b.lo == 0.0 && b.hi == 0.0)
     }
 
     fn kbps(channels: usize) -> u32 {
@@ -178,7 +184,7 @@ impl Film {
     }
 
     pub async fn with_sound(&self, tick: &Tick, t: &Track) -> Result<Vec<Bit>, Fail> {
-        let sound = aac(tick, t, 0..t.len(), Self::kbps(t.channels)).await?;
+        let sound = if self.no_sound(t) { None } else { Some(aac(tick, t, 0..t.len(), Self::kbps(t.channels)).await?) };
         let changed = || Fail::because("the video changed since it was opened");
         #[cfg(target_arch = "wasm32")]
         let movie = &self.movie;
@@ -193,7 +199,7 @@ impl Film {
             Some(parts) => Some(movie.cut(&parts).ok_or_else(|| Fail::because("nothing of the picture is left"))?),
             None => None,
         };
-        movie.with_sound(&sound, cut.as_ref()).ok_or_else(changed)
+        movie.with_sound(sound.as_ref(), t.seconds(), cut.as_ref()).ok_or_else(changed)
     }
 
     /// what has to come in front of the file so that every player takes it for an mp4, if it is none
@@ -210,6 +216,8 @@ pub struct Movie {
     pub size: u64,
     /// the track that was opened
     pub sound: u32,
+    /// whether that track is only there for sound that may be added later, because the video had none
+    pub silent: bool,
     /// only for an mkv: when it begins, and a smaller one with nothing but its sound
     pub zero: Option<f64>,
     pub alone: Vec<Bit>,
@@ -452,16 +460,22 @@ impl Walk {
     /// nothing when it was another kind of file
     pub fn movie(self) -> Option<Movie> {
         let size = self.size;
-        match self.kind {
-            Kind::Mkv(w) => w.movie(size),
+        let mut movie = match self.kind {
+            Kind::Mkv(w) => w.movie(size)?,
             Kind::Mp4 { ftyp, mut moov, parts } if !moov.is_empty() => {
                 if find(&moov, &[b"mvex"]).is_some() {
                     moov = fragments::joined(&moov, &parts, size).unwrap_or(moov);
                 }
-                Some(Movie { ftyp, moov, size, sound: 0, zero: None, alone: vec![] })
+                Movie { ftyp, moov, size, sound: 0, silent: false, zero: None, alone: vec![] }
             }
-            _ => None,
+            _ => return None,
+        };
+        movie.silent = !movie.traks().any(|t| t.kind == *b"soun") && movie.picture_mark().is_some();
+        if movie.silent {
+            movie.sound = movie.traks().map(|t| t.id).max()?.checked_add(1)?;
+            movie.moov.extend(no_sound(movie.sound, &[]));
         }
+        Some(movie)
     }
 }
 
@@ -665,6 +679,19 @@ impl Movie {
         Some((trak, stbl))
     }
 
+    /// how long the picture is
+    pub fn seconds(&self) -> Option<f64> {
+        let (trak, _) = self.pictures()?;
+        let list = self.list(&trak);
+        let all: f64 = list.iter().map(|r| r.1).sum();
+        if all > 0.0 && all.is_finite() {
+            return Some(all);
+        }
+        let mdhd = find(trak.atom.body, &[b"mdia", b"mdhd"])?;
+        let len = if mdhd.first() == Some(&1) { u64_at(mdhd, 24)? } else { u32_at(mdhd, 16)? as u64 };
+        Some(len as f64 / trak.scale - list.first().and_then(|r| r.0).unwrap_or(0.0))
+    }
+
     /// when the key frames are shown, in seconds
     fn keys(&self) -> Option<Vec<f64>> {
         let (trak, stbl) = self.pictures()?;
@@ -736,8 +763,8 @@ impl Movie {
         Cut::new(stbl, trak.scale, &all)
     }
 
-    /// the same file with other sound, and with another picture if that was cut
-    fn with_sound(&self, sound: &Aac, cut: Option<&Cut>) -> Option<Vec<Bit>> {
+    /// the same file with other sound or none at all, and with another picture if that was cut. now it is `seconds` long.
+    fn with_sound(&self, sound: Option<&Aac>, seconds: f64, cut: Option<&Cut>) -> Option<Vec<Bit>> {
         let mut traks: Vec<Trak> = self.traks().filter(|t| if cut.is_some() { t.kind == *b"vide" } else { t.kind != *b"soun" }).collect();
         let mut list = match cut {
             Some(c) => {
@@ -746,7 +773,7 @@ impl Movie {
             }
             None => self.picture()?,
         };
-        let mut new = sound.chunks(traks.len()).peekable();
+        let mut new = sound.into_iter().flat_map(|s| s.chunks(traks.len())).peekable();
         let mut order = vec![];
         for c in list.drain(..) {
             while let Some(s) = new.next_if(|s| s.time <= c.time) {
@@ -764,13 +791,13 @@ impl Movie {
             p.resize(p.len().max(c.nth + 1), 0);
         }
         // the first time only shows how long it gets
-        let mut moov = self.described(&traks, &places, sound, cut, long)?;
+        let mut moov = self.described(&traks, &places, sound, seconds, cut, long)?;
         let mut at = (self.ftyp.len() + moov.len() + 16) as u64;
         for c in &order {
             places[c.track][c.nth] = at;
             at += c.bit.size();
         }
-        moov = self.described(&traks, &places, sound, cut, long)?;
+        moov = self.described(&traks, &places, sound, seconds, cut, long)?;
 
         let mut head = [&self.ftyp[..], &moov].concat();
         head.extend_from_slice(b"\0\0\0\x01mdat");
@@ -785,11 +812,18 @@ impl Movie {
         Some(bits)
     }
 
-    fn described(&self, traks: &[Trak], places: &[Vec<u64>], sound: &Aac, cut: Option<&Cut>, long: bool) -> Option<Vec<u8>> {
+    fn described(
+        &self,
+        traks: &[Trak],
+        places: &[Vec<u64>],
+        sound: Option<&Aac>,
+        seconds: f64,
+        cut: Option<&Cut>,
+        long: bool,
+    ) -> Option<Vec<u8>> {
         // apple's own format describes sound a little differently
         let mov = self.ftyp.get(8..12).is_none_or(|brand| brand == b"qt  ");
         let scale = self.scale()?;
-        let seconds = sound.len as f64 / sound.rate as f64;
         let mut out = vec![];
         for a in atoms(&self.moov) {
             if a.name != *b"trak" {
@@ -814,7 +848,7 @@ impl Movie {
                     b"stco" | b"co64" => Some(offsets(&places[k], long)),
                     _ => None,
                 }));
-            } else if self.traks().any(|t| same(&t) && t.id == self.sound) {
+            } else if let Some(sound) = sound.filter(|_| self.traks().any(|t| same(&t) && t.id == self.sound)) {
                 out.extend(changed(a, &mut |a| match &a.name {
                     b"tkhd" => Some([with_length(a, 20, seconds * scale), sound.edts(scale)].concat()),
                     b"edts" => Some(vec![]),
@@ -911,6 +945,28 @@ fn with_scale(mut a: Vec<u8>, scale: u32) -> Option<Vec<u8>> {
     let at = if a.get(8) == Some(&1) { 28 } else { 20 };
     a.get_mut(at..at + 4)?.copy_from_slice(&scale.to_be_bytes());
     Some(a)
+}
+
+pub fn square() -> Vec<u8> {
+    be(&[1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30])
+}
+
+/// a whole track
+pub fn trak_of(id: u32, kind: &[u8; 4], volume: u32, size: [u32; 2], edts: &[u8], mdhd: &[u8], stbl: &[u8]) -> Vec<u8> {
+    let head = if kind == b"vide" { atom(b"vmhd", &[&be(&[1, 0, 0])]) } else { atom(b"smhd", &[&[0; 8]]) };
+    let here = atom(b"dref", &[&be(&[0, 1]), &atom(b"url ", &[&be(&[1])])]);
+    let minf = [head, atom(b"dinf", &[&here]), atom(b"stbl", &[stbl])].concat();
+    let hdlr = atom(b"hdlr", &[&[0; 8], kind, &[0; 13]]);
+    let mdia = [atom(b"mdhd", &[mdhd]), hdlr, atom(b"minf", &[&minf])].concat();
+    let tkhd = [be(&[3, 0, 0, id, 0, u32_at(mdhd, 16).unwrap_or(0), 0, 0, 0, volume]), square(), be(&size.map(|n| n << 16))].concat();
+    atom(b"trak", &[&atom(b"tkhd", &[&tkhd]), edts, &atom(b"mdia", &[&mdia])])
+}
+
+/// a sound track with nothing in it, to be filled later
+pub fn no_sound(id: u32, edts: &[u8]) -> Vec<u8> {
+    let nothing = [b"stts", b"stsc", b"stco"].map(|name| atom(name, &[&[0; 8]])).concat();
+    let stbl = [atom(b"stsd", &[&[0; 8]]), nothing, atom(b"stsz", &[&[0; 12]])].concat();
+    trak_of(id, b"soun", 0x0100 << 16, [0; 2], edts, &be(&[0, 0, 0, 1_000_000, 0, 0x55c4 << 16]), &stbl)
 }
 
 pub fn offsets(places: &[u64], long: bool) -> Vec<u8> {
@@ -1043,7 +1099,6 @@ impl Aac {
     pub fn m4a(&self, tags: &Tags) -> Vec<u8> {
         let ftyp = atom(b"ftyp", &[b"M4A \0\0\x02\0M4A mp42isom"]);
         let rate = self.rate as f64;
-        let square = [1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30];
         let hdlr = |kind: &[u8; 4], maker: &[u8; 4]| atom(b"hdlr", &[&[0; 8], kind, maker, &[0; 9]]);
         let mut places: Vec<u64> = self.chunks(0).map(|c| c.bit.size()).collect();
         let describe = |places: &[u64]| {
@@ -1051,9 +1106,9 @@ impl Aac {
             let minf = [atom(b"smhd", &[&[0; 8]]), atom(b"dinf", &[&url]), self.stbl(places, false, false)].concat();
             let mdhd = be(&[0, 0, 0, self.rate, (self.sizes.len() * Self::FRAME) as u32, 0x55c4 << 16]);
             let mdia = [atom(b"mdhd", &[&mdhd]), hdlr(b"soun", &[0; 4]), atom(b"minf", &[&minf])].concat();
-            let tkhd = [be(&[3, 0, 0, 1, 0, self.len as u32, 0, 0, 0, 0x0100 << 16]), be(&square), be(&[0, 0])].concat();
+            let tkhd = [be(&[3, 0, 0, 1, 0, self.len as u32, 0, 0, 0, 0x0100 << 16]), square(), be(&[0, 0])].concat();
             let trak = [atom(b"tkhd", &[&tkhd]), self.edts(rate), atom(b"mdia", &[&mdia])].concat();
-            let mvhd = [&be(&[0, 0, 0, self.rate, self.len as u32, 1 << 16, 0x0100 << 16, 0, 0]), &be(&square), &[0; 24][..], &be(&[2])];
+            let mvhd = [&be(&[0, 0, 0, self.rate, self.len as u32, 1 << 16, 0x0100 << 16, 0, 0]), &square(), &[0; 24][..], &be(&[2])];
             let meta = [&[0; 4][..], &hdlr(b"mdir", b"appl"), &atom(b"ilst", &[&tags.ilst()])].concat();
             let all = [atom(b"mvhd", &[&mvhd.concat()]), atom(b"trak", &[&trak]), atom(b"udta", &[&atom(b"meta", &[&meta])])];
             atom(b"moov", &[&all.concat()])
@@ -1122,7 +1177,7 @@ mod tests {
             let t = Track::from_source(Source::new(48_000, vec![vec![0.1; 48_000 * 3]; 2]));
             let sound = wait(aac(&Tick::quiet(), &t, 0..t.len(), 128)).unwrap();
             let new: Vec<u8> = m
-                .with_sound(&sound, None)
+                .with_sound(Some(&sound), 3.0, None)
                 .unwrap()
                 .into_iter()
                 .flat_map(|b| match b {
@@ -1151,7 +1206,7 @@ mod tests {
         let t = Track::from_source(Source::new(48_000, vec![vec![0.1; 48_000 * 3]; 2]));
         let sound = wait(aac(&Tick::quiet(), &t, 0..t.len(), 128)).unwrap();
         for cut in [None, m.cut(&[(1.0, Some((0.5, 1.0))), (2.0, Some((0.5, 0.5)))])] {
-            let Bit::New(head) = m.with_sound(&sound, cut.as_ref()).unwrap().swap_remove(0) else { panic!() };
+            let Bit::New(head) = m.with_sound(Some(&sound), 3.0, cut.as_ref()).unwrap().swap_remove(0) else { panic!() };
             let mut new = read(&head);
             for t in new.traks().filter(|t| cut.is_some() || t.kind == *b"soun") {
                 let tkhd = find(t.atom.body, &[b"tkhd"]).unwrap();
@@ -1194,7 +1249,7 @@ mod tests {
                     m.reel();
                     if m.picture_mark().is_some() {
                         let cut = m.cut(&parts);
-                        m.with_sound(&sound, cut.as_ref());
+                        m.with_sound(Some(&sound), 1.0, cut.as_ref());
                     }
                 }
             }

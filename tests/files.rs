@@ -6,7 +6,7 @@ use snick::{
     effects::{Effect, apply},
     encode::{Format, encode},
     job::{Fail, Tick, wait},
-    movie::Film,
+    movie::{Bit, Film},
     platform::{Input, write},
     tags::Tags,
     track::Track,
@@ -208,6 +208,29 @@ fn new_sound_goes_back_into_a_video() {
         std::fs::remove_file(&path).unwrap();
     }
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_video_without_sound_can_be_cut() {
+    let (name, old) = ("silent.mp4", &include_bytes!("odd/silent.mp4")[..]);
+    let input = Input::Bytes(name.into(), old.into());
+    let (t, movie, _) = wait(decode::open(&Tick::quiet(), input.data().unwrap(), None, name)).unwrap();
+    let film = Film::new(input, movie.unwrap(), t.len()).unwrap();
+    let t = film.marked(&t);
+    assert!((t.seconds() - 4.0).abs() < 1e-6 && film.no_sound(&t));
+    let half = t.remove(0..t.len() / 2);
+    let song = song(t.rate, 1).slice(0..t.len() / 4).with_scenes(half.scenes(0..t.len() / 4));
+    for new in [half.clone(), half.replace(0..song.len(), &song)] {
+        let bits = wait(film.with_sound(&Tick::quiet(), &new)).unwrap().into_iter();
+        let bytes = bits.flat_map(|b| match b {
+            Bit::New(b) => b,
+            Bit::Old(r) => old[r.start as usize..r.end as usize].to_vec(),
+        });
+        let bytes = bytes.collect::<Vec<_>>();
+        let (back, movie, _) = wait(decode::open(&Tick::quiet(), Box::new(Cursor::new(bytes)), None, name)).unwrap();
+        assert_eq!((back.len(), movie.unwrap().silent), (new.len(), film.no_sound(&new)));
+        assert!(film.no_sound(&new) || closeness(&new, &back) > 15.0);
+    }
 }
 
 /// some sound does not get smaller as 24 bit flac, but it may not grow either

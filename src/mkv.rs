@@ -3,7 +3,7 @@
 
 use crate::{
     cut::times,
-    movie::{Bit, Movie, atom, be, edts, offsets, u32_at},
+    movie::{Bit, Movie, atom, be, edts, no_sound, offsets, square, trak_of},
 };
 use std::ops::Range;
 
@@ -221,15 +221,13 @@ impl Walk {
         let mut moov = atom(b"mvhd", &mvhd);
         moov.extend(trak);
         for t in sounds {
-            // a place for the new sound. only the list says something: what the encoder put in front is not played
-            let nothing = [b"stts", b"stsc", b"stco"].map(|name| atom(name, &[&[0; 8]])).concat();
-            let stbl = [atom(b"stsd", &[&[0; 8]]), nothing, atom(b"stsz", &[&[0; 12]])].concat();
+            // only the list says something: what the encoder put in front is not played
             let edts = if t.delay > 0.0 { edts(0.0, 0.0, (t.delay / 1e3).min(2e9) as u32) } else { vec![] };
-            moov.extend(trak_of(t.id as u32, b"soun", 0x0100 << 16, [0; 2], &edts, &be(&[0, 0, 0, 1_000_000, 0, 0x55c4 << 16]), &stbl));
+            moov.extend(no_sound(t.id as u32, &edts));
         }
         let ftyp = atom(b"ftyp", &[b"isom\0\0\x02\0isomiso2mp41"]);
         self.front.append(&mut self.sound);
-        Some(Movie { ftyp, moov, size, sound: 0, zero: Some(zero / 1e9), alone: self.front })
+        Some(Movie { ftyp, moov, size, sound: 0, silent: false, zero: Some(zero / 1e9), alone: self.front })
     }
 }
 
@@ -359,10 +357,6 @@ fn stretch(t: &Track) -> [u32; 2] {
     [over / a, under / a].map(|n| n.min(u32::MAX as u64) as u32)
 }
 
-fn square() -> Vec<u8> {
-    be(&[1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30])
-}
-
 /// the picture track, and how long it is. it begins `late` nanoseconds after the rest.
 fn describe(t: &Track, entry: &[u8], frames: &[Frame], late: f64) -> Option<(Vec<u8>, u32)> {
     let mut order: Vec<f64> = frames.iter().map(|f| f.shown).collect();
@@ -410,14 +404,4 @@ fn describe(t: &Track, entry: &[u8], frames: &[Frame], late: f64) -> Option<(Vec
     let edts = edts(late, len as f64, ahead as u32);
     let mdhd = be(&[0, 0, 0, SCALE as u32, len as u32, 0x55c4 << 16]);
     Some((trak_of(t.id as u32, b"vide", 0, size, &edts, &mdhd, &stbl), end))
-}
-
-fn trak_of(id: u32, kind: &[u8; 4], volume: u32, size: [u32; 2], edts: &[u8], mdhd: &[u8], stbl: &[u8]) -> Vec<u8> {
-    let head = if kind == b"vide" { atom(b"vmhd", &[&be(&[1, 0, 0])]) } else { atom(b"smhd", &[&[0; 8]]) };
-    let here = atom(b"dref", &[&be(&[0, 1]), &atom(b"url ", &[&be(&[1])])]);
-    let minf = [head, atom(b"dinf", &[&here]), atom(b"stbl", &[stbl])].concat();
-    let hdlr = atom(b"hdlr", &[&[0; 8], kind, &[0; 13]]);
-    let mdia = [atom(b"mdhd", &[mdhd]), hdlr, atom(b"minf", &[&minf])].concat();
-    let tkhd = [be(&[3, 0, 0, id, 0, u32_at(mdhd, 16).unwrap_or(0), 0, 0, 0, volume]), square(), be(&size.map(|n| n << 16))].concat();
-    atom(b"trak", &[&atom(b"tkhd", &[&tkhd]), edts, &atom(b"mdia", &[&mdia])])
 }

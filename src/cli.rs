@@ -118,6 +118,9 @@ fn work(w: Wish) -> Result<String, Fail> {
         "mp4" | "mov" | "m4v" => None,
         _ => return Err(Fail::because(format!("{to} has to end in mp3, m4a, wav, flac, opus, mp4 or mov"))),
     };
+    if format.is_some() && film.as_ref().is_some_and(|f| f.no_sound(&t)) {
+        return Err(Fail::because(format!("there is no sound in {from}")));
+    }
     let film = match film.filter(|_| format.is_none()) {
         Some(f) if f.ending != ending => {
             return Err(Fail::because(format!("the picture is copied as it is, so the new file has to end in .{}", f.ending)));

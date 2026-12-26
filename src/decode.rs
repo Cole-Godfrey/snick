@@ -34,6 +34,10 @@ pub async fn open(
         hint.with_extension(&end.to_lowercase());
     }
     let mut movie = if movie.is_some() { movie } else { Movie::read(tick, &mut *data).await? };
+    if let Some(seconds) = movie.as_ref().filter(|m| m.silent).and_then(Movie::seconds) {
+        let len = (seconds.clamp(0.0, 24.0 * 3600.0) * 48_000.0) as usize;
+        return Ok((Track::silence(48_000, 1, len), movie, true));
+    }
     if let Some(m) = &mut movie {
         data = m.only_sound(data);
     }

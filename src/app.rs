@@ -159,8 +159,8 @@ struct New {
     name: String,
     track: Track,
     film: Option<Arc<Film>>,
-    /// there is a picture, but not one that can be cut
-    blind: bool,
+    /// something to know about it
+    note: &'static str,
     recorded: bool,
 }
 
@@ -348,8 +348,12 @@ impl App {
             let (track, movie, picture) = decode::open(&tick, data, movie, &name).await?;
             let film = movie.and_then(|m| Film::new(input, m, track.len())).map(Arc::new);
             let track = film.as_ref().map_or_else(|| track.clone(), |f| f.marked(&track));
-            let blind = picture && film.is_none();
-            Ok(Msg::Opened(New { name, track, film, blind, recorded: false }))
+            let note = match &film {
+                None if picture => "i can only take the sound from this video",
+                Some(f) if f.no_sound(&track) => "this video has no sound, but you can cut it",
+                _ => "",
+            };
+            Ok(Msg::Opened(New { name, track, film, note, recorded: false }))
         });
     }
 
@@ -469,10 +473,10 @@ impl App {
         }
     }
 
-    fn show_new(&mut self, ctx: &egui::Context, New { name, track, film, blind, recorded }: New) {
+    fn show_new(&mut self, ctx: &egui::Context, New { name, track, film, note, recorded }: New) {
         self.stop();
-        if blind {
-            self.say("i can only take the sound from this video", false);
+        if !note.is_empty() {
+            self.say(note, false);
         }
         self.screen = film.as_ref().and_then(|f| Screen::new(ctx, f));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} - snick")));
@@ -712,7 +716,7 @@ impl App {
     }
 
     pub fn recorded(&mut self, ctx: &egui::Context, s: Source) {
-        self.arrive(ctx, New { name: "recording".into(), track: Track::from_source(s), film: None, blind: false, recorded: true });
+        self.arrive(ctx, New { name: "recording".into(), track: Track::from_source(s), film: None, note: "", recorded: true });
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
@@ -1002,10 +1006,10 @@ impl App {
                         None => "only the sound changes. the picture stays exactly as it is.",
                         Some(_) if empty => "nothing of the picture is left. save it as a sound file.",
                         Some(p) if p.iter().all(seen) => {
-                            "the picture is cut along with the sound, without encoding it again. some of the frames you cut out stay in the file, hidden."
+                            "the picture is cut without encoding it again. some of the frames you cut out stay in the file, hidden."
                         }
                         Some(_) => {
-                            "the picture is cut along with the sound, and stands still where you added some. some of the frames you cut out stay in the file, hidden."
+                            "the picture is cut without encoding it again, and stands still where you added sound. some of the frames you cut out stay in the file, hidden."
                         }
                     };
                     ui.label(RichText::new(text).size(12.5).color(if empty { t.accent } else { t.soft }));
