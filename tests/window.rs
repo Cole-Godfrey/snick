@@ -1,8 +1,8 @@
 //! uses the app the way a person would
 
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, ViewportCommand, ViewportEvent, ViewportId, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
-use snick::app::App;
+use snick::{app::App, audio::Source, doc::Doc, encode, job, platform::Input, tags::Tags, track::Track};
 
 struct Test(Harness<'static, Option<App>>);
 
@@ -34,6 +34,44 @@ impl Test {
 
     fn app(&self) -> &App {
         self.0.state().as_ref().unwrap()
+    }
+
+    fn doc(&self) -> &Doc {
+        self.app().doc.as_ref().unwrap()
+    }
+
+    fn change(&mut self, f: impl FnOnce(&mut App, &egui::Context)) {
+        let ctx = self.0.ctx.clone();
+        f(self.0.state_mut().as_mut().unwrap(), &ctx);
+    }
+
+    /// the way a dropped file comes in
+    fn load(&mut self, name: &str, seconds: usize) {
+        let t = Track::from_source(tone(seconds));
+        let wav = encode::Format::Wav { bits: 16 };
+        let bytes = job::wait(encode::encode(&job::Tick::quiet(), &t, 0..t.len(), wav, &Tags::default())).unwrap();
+        self.change(|app, ctx| app.load(ctx, Input::Bytes(name.into(), bytes)));
+        self.wait();
+    }
+
+    fn recorded(&mut self, seconds: usize) {
+        self.change(|app, ctx| app.recorded(ctx, tone(seconds)));
+        self.wait();
+    }
+
+    fn sees(&self, text: &str) -> bool {
+        self.0.query_all_by_label_contains(text).next().is_some()
+    }
+
+    fn told(&self, c: ViewportCommand) -> bool {
+        self.0.output().viewport_output.values().any(|v| v.commands.contains(&c))
+    }
+
+    /// clicks the cross of the window. says whether it went away.
+    fn closes(&mut self) -> bool {
+        self.0.input_mut().viewports.get_mut(&ViewportId::ROOT).unwrap().events.push(ViewportEvent::Close);
+        self.0.step();
+        !self.told(ViewportCommand::CancelClose)
     }
 
     /// until nothing is being worked on any more
@@ -79,6 +117,10 @@ impl Test {
         let d = self.app().doc.as_ref().unwrap();
         d.sel.as_ref().map_or(0.0, |s| s.len() as f64 / d.track.rate as f64)
     }
+}
+
+fn tone(seconds: usize) -> Source {
+    Source::new(8000, vec![(0..seconds * 8000).map(|i| (i as f32 * 0.2).sin() * 0.5).collect()])
 }
 
 const A: Pos2 = pos2(300.0, 300.0);
@@ -253,4 +295,104 @@ fn a_light_desktop_does_not_mix_with_dark_colours() {
         let v = t.0.ctx.global_style().visuals.clone();
         assert_eq!((v.dark_mode, v.override_text_color, v.window_fill), (want.dark, Some(want.text), want.panel), "{system:?}");
     }
+}
+
+#[test]
+fn a_recording_is_not_lost_by_accident() {
+    let mut t = Test::new();
+    t.load("a.wav", 5);
+    t.recorded(60);
+    let beside = pos2(100.0, 600.0);
+    t.drag(beside, beside);
+    t.key(Modifiers::NONE, Key::Escape);
+    assert!(t.sees("where should it go?"));
+    assert!(!t.closes());
+    t.wait();
+    t.click("keep editing");
+    t.click("on its own");
+    assert_eq!((t.seconds(), t.doc().changed()), (60.0, true));
+    assert!(!t.closes());
+}
+
+#[test]
+fn a_new_file_does_not_throw_changes_away() {
+    let mut t = Test::new();
+    t.load("a.wav", 5);
+    t.drag(A, B);
+    t.key(Modifiers::NONE, Key::Delete);
+    let left = t.seconds();
+    t.load("b.wav", 3);
+    t.click("on its own");
+    assert!(t.sees("close without saving?"));
+    t.click("keep editing");
+    assert_eq!((t.doc().name.as_str(), t.seconds()), ("a.wav", left));
+    t.click("on its own");
+    t.click("close anyway");
+    assert_eq!((t.doc().name.as_str(), t.seconds()), ("b.wav", 3.0));
+    assert!(t.closes());
+}
+
+#[test]
+fn files_can_be_added_one_after_another() {
+    let mut t = Test::new();
+    t.load("a.wav", 5);
+    for (more, all) in [(60, 65.0), (7, 72.0)] {
+        t.load("more.wav", more);
+        t.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(t.seconds(), all);
+    }
+}
+
+#[test]
+fn letters_go_into_the_name_and_not_into_the_sound() {
+    let mut t = Test::open();
+    t.drag(A, B);
+    t.key(Modifiers::COMMAND, Key::S);
+    t.0.event(Event::Text("k".into()));
+    t.key(Modifiers::NONE, Key::K);
+    t.click("wav");
+    t.key(Modifiers::NONE, Key::M);
+    t.key(Modifiers::NONE, Key::Escape);
+    t.click("keys and gestures");
+    t.key(Modifiers::NONE, Key::K);
+    assert!(!t.doc().changed());
+    t.key(Modifiers::NONE, Key::Escape);
+    // the tab key may not get in the way of the shortcuts
+    t.key(Modifiers::NONE, Key::Delete);
+    t.key(Modifiers::NONE, Key::Tab);
+    assert!(t.doc().changed());
+    t.key(Modifiers::COMMAND, Key::Z);
+    assert!(!t.doc().changed());
+}
+
+#[test]
+fn a_low_window_works_too() {
+    let mut t = Test::open();
+    for high in [400.0, 360.0, 300.0, 280.0, 260.0, 230.0, 200.0, 120.0, 50.0] {
+        t.0.set_size(vec2(844.0, high));
+        t.wait();
+        t.key(Modifiers::NONE, Key::S);
+        t.key(Modifiers::NONE, Key::S);
+    }
+}
+
+#[test]
+fn closing_waits_for_a_file_that_is_being_saved() {
+    let folder = std::env::temp_dir().join(format!("snick-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("a.mp3");
+    std::fs::write(&path, "old").unwrap();
+    let mut t = Test::new();
+    t.load("a.wav", 60);
+    let what = (t.doc().track.clone(), 0..t.doc().track.len(), encode::Format::Mp3 { kbps: 192 }, Default::default());
+    t.change(|app, ctx| app.write(ctx, path.clone(), what));
+    assert!(!t.closes());
+    let mut closed = false;
+    while t.app().busy() || !closed {
+        t.0.step();
+        closed |= t.told(ViewportCommand::Close);
+    }
+    assert!(std::fs::read(&path).unwrap().len() > 1_000_000);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    std::fs::remove_dir_all(&folder).unwrap();
 }

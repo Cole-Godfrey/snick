@@ -62,8 +62,87 @@ pub fn ask_where(window: &eframe::Frame, name: &str, ending: &str) -> Answer {
     Box::pin(d.set_file_name(format!("{name}.{ending}")).save_file())
 }
 
+/// puts a new file in place of an old one only once it is complete,
+/// so that a full disk does not cost both
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::{fs, io::Write};
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let mut part = path.clone().into_os_string();
+    part.push(".snick-part");
+    // the folder may only allow changing files that are there already
+    let Ok(mut f) = fs::File::create_new(&part) else { return fs::write(&path, bytes) };
+    let done = f.write_all(bytes).and_then(|()| f.sync_all()).and_then(|()| {
+        if let Ok(old) = fs::metadata(&path) {
+            let _ = fs::set_permissions(&part, old.permissions());
+        }
+        fs::rename(&part, &path)
+    });
+    if done.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    done
+}
+
+/// everywhere else the window is asked first
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos")))]
+pub fn guard(_unsaved: bool) {}
+
+#[cfg(target_os = "macos")]
+pub use mac::guard;
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use objc2::{
+        MainThreadMarker, ffi,
+        runtime::{AnyObject, Imp, Sel},
+        sel,
+    };
+    use objc2_app_kit::NSApplication;
+    use std::sync::{
+        Once,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    };
+
+    static UNSAVED: AtomicBool = AtomicBool::new(false);
+
+    /// quitting from the menu or the dock goes past the window, and with it past the question about unsaved changes.
+    /// the window library has no way to stop that, so this adds one to its app delegate.
+    pub fn guard(unsaved: bool) {
+        static ONCE: Once = Once::new();
+        UNSAVED.store(unsaved, Relaxed);
+        let Some(main) = MainThreadMarker::new() else { return };
+        ONCE.call_once(|| {
+            let Some(delegate) = NSApplication::sharedApplication(main).delegate() else { return };
+            let delegate: &AnyObject = (*delegate).as_ref();
+            let class: *const _ = delegate.class();
+            // SAFETY: the types are those of applicationShouldTerminate:
+            unsafe {
+                let f = std::mem::transmute::<unsafe extern "C-unwind" fn(&AnyObject, Sel, &NSApplication) -> usize, Imp>(may_quit);
+                ffi::class_addMethod(class.cast_mut(), sel!(applicationShouldTerminate:), f, c"Q@:@".as_ptr());
+            }
+        });
+    }
+
+    unsafe extern "C-unwind" fn may_quit(_: &AnyObject, _: Sel, app: &NSApplication) -> usize {
+        const NO: usize = 0;
+        const YES: usize = 1;
+        if !UNSAVED.load(Relaxed) {
+            return YES;
+        }
+        // its successor only exists since macos 14
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        for w in app.windows() {
+            w.deminiaturize(None);
+            w.performClose(None);
+        }
+        NO
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
-pub use web::{can_drop, download, dropped, guard_tab, pick};
+pub use web::{can_drop, download, dropped, guard, pick};
 
 #[cfg(target_arch = "wasm32")]
 mod web {
@@ -168,7 +247,7 @@ mod web {
     }
 
     /// asks before the tab is closed while there are unsaved changes
-    pub fn guard_tab(unsaved: bool) {
+    pub fn guard(unsaved: bool) {
         let w = web_sys::window().unwrap();
         if !unsaved {
             w.set_onbeforeunload(None);

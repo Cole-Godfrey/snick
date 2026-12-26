@@ -101,7 +101,8 @@ pub fn paint(p: &Painter, rect: Rect, t: &Track, v: &View, look: &Look, cache: &
 fn channel(p: &Painter, r: Rect, t: &Track, ch: usize, v: &View, look: &Look, out: &mut Vec<Shape>) {
     let half = r.height() * 0.46 * look.tall;
     let mid = r.center().y;
-    let clip = |y: f32| y.clamp(r.top() + 1.0, r.bottom() - 1.0);
+    // not `clamp`, which would panic in a window that is too low
+    let clip = |y: f32| y.max(r.top() + 1.0).min(r.bottom() - 1.0);
     let fade = |at: f64, c: Color32| match &look.sel {
         Some(s) if at < s.start as f64 || at >= s.end as f64 => look.theme.bg.lerp_to_gamma(c, 0.4),
         _ => c,

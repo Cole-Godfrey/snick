@@ -19,7 +19,7 @@ use crate::{
 };
 use egui::{
     Align2, Area, Color32, CornerRadius, CursorIcon, Frame, Id, Key, KeyboardShortcut, Margin, Modifiers, Order, Panel, PointerButton,
-    Popup, PopupCloseBehavior, Pos2, Rect, RectAlign, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Popup, PopupCloseBehavior, Pos2, Rect, RectAlign, RichText, Sense, Stroke, StrokeKind, Ui, pos2, text::CCursorRange, vec2,
 };
 use std::{
     future::Future,
@@ -107,7 +107,7 @@ enum Msg {
 }
 
 /// what to save
-type Wanted = (Track, Range<usize>, Format, Arc<Tags>);
+pub type Wanted = (Track, Range<usize>, Format, Arc<Tags>);
 
 /// the track, unless only a part of it was saved
 fn whole((t, r, ..): Wanted) -> Option<Track> {
@@ -121,11 +121,20 @@ enum Dialog {
     Save(String, Wanted),
 }
 
-enum Ask {
-    /// what to do with a second file
-    Where(String, Track),
+/// a second file or a recording, until someone says where it should go
+struct New {
+    name: String,
+    track: Track,
+    recorded: bool,
+}
+
+/// what somebody wants to do although not everything is saved
+#[derive(Clone, Copy, PartialEq)]
+enum Leave {
+    /// show only the file that waits in `ask`
+    File,
     #[cfg(not(target_arch = "wasm32"))]
-    Close,
+    Window,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -173,6 +182,8 @@ enum Kind {
 
 struct Export {
     open: bool,
+    /// it just opened, so the name should be ready for typing
+    fresh: bool,
     name: String,
     kind: Kind,
     kbps: u32,
@@ -192,9 +203,12 @@ pub struct App {
     looped: bool,
     rec: Option<Recorder>,
     job: Option<Job<Msg>>,
+    /// the job writes a file
+    saving: bool,
     picks: (mpsc::Sender<Input>, mpsc::Receiver<Input>),
     clip: Option<Track>,
-    ask: Option<Ask>,
+    ask: Option<New>,
+    leave: Option<Leave>,
     /// a short message, whether it is bad news, and when it was first shown
     toast: Option<(String, bool, Option<f64>)>,
     help: bool,
@@ -235,9 +249,11 @@ impl App {
             looped: false,
             rec: None,
             job: None,
+            saving: false,
             picks: mpsc::channel(),
             clip: None,
             ask: None,
+            leave: None,
             toast: None,
             help: false,
             tool: None,
@@ -254,7 +270,7 @@ impl App {
                 voice: 0.0,
                 treble: 0.0,
             },
-            export: Export { open: false, name: String::new(), kind: Kind::Mp3, kbps: 192, bits: 16, only_sel: false },
+            export: Export { open: false, fresh: false, name: String::new(), kind: Kind::Mp3, kbps: 192, bits: 16, only_sel: false },
             anchor: None,
             before: (None, 0),
             spectrum: false,
@@ -304,6 +320,7 @@ impl App {
     {
         if self.job.is_none() {
             self.job = Some(Job::start(ctx, name, work));
+            self.saving = false;
         }
     }
 
@@ -333,13 +350,7 @@ impl App {
         match result {
             Err(Fail::Stopped) => {}
             Err(Fail::Because(why)) => self.say(why, true),
-            Ok(Msg::Opened(name, s)) => {
-                let t = Track::from_source(s);
-                match &self.doc {
-                    Some(d) if !d.track.is_empty() => self.ask = Some(Ask::Where(name, t)),
-                    _ => self.show_doc(ctx, name, t),
-                }
-            }
+            Ok(Msg::Opened(name, s)) => self.arrive(ctx, New { name, track: Track::from_source(s), recorded: false }),
             Ok(Msg::Fits(clip, r)) => {
                 if let Some(d) = &mut self.doc {
                     let at = r.start;
@@ -372,14 +383,7 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Msg::Picked(path)) => self.load(ctx, Input::Path(path)),
             #[cfg(not(target_arch = "wasm32"))]
-            Ok(Msg::SaveTo(path, what)) => {
-                let shown = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                self.start(ctx, format!("saving {shown}"), move |tick| async move {
-                    let bytes = encode::encode(&tick, &what.0, what.1.clone(), what.2, &what.3).await?;
-                    std::fs::write(&path, bytes).map_err(|e| Fail::because(format!("could not save: {e}")))?;
-                    Ok(Msg::Saved(shown, whole(what)))
-                });
-            }
+            Ok(Msg::SaveTo(path, what)) => self.write(ctx, path, what),
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Msg::Saved(name, t)) => self.saved(name, t),
             #[cfg(target_arch = "wasm32")]
@@ -390,6 +394,17 @@ impl App {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn write(&mut self, ctx: &egui::Context, path: std::path::PathBuf, what: Wanted) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.start(ctx, format!("saving {name}"), move |tick| async move {
+            let bytes = encode::encode(&tick, &what.0, what.1.clone(), what.2, &what.3).await?;
+            platform::write(&path, &bytes).map_err(|e| Fail::because(format!("could not save: {e}")))?;
+            Ok(Msg::Saved(name, whole(what)))
+        });
+        self.saving = true;
+    }
+
     fn saved(&mut self, name: String, t: Option<Track>) {
         if let (Some(d), Some(t)) = (&mut self.doc, t) {
             d.mark_saved(t);
@@ -397,17 +412,31 @@ impl App {
         self.say(format!("saved {name}"), false);
     }
 
-    fn show_doc(&mut self, ctx: &egui::Context, name: String, t: Track) {
+    fn arrive(&mut self, ctx: &egui::Context, new: New) {
+        match &self.doc {
+            Some(d) if !d.track.is_empty() => self.ask = Some(new),
+            _ => self.show_new(ctx, new),
+        }
+    }
+
+    fn show_new(&mut self, ctx: &egui::Context, New { name, track, recorded }: New) {
         self.stop();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} - snick")));
         self.export.name.clear();
-        self.export.kind = match name.rsplit('.').next().unwrap_or("") {
+        self.export.kind = match name.to_lowercase().rsplit('.').next().unwrap_or("") {
             "wav" | "aif" | "aiff" => Kind::Wav,
             "flac" => Kind::Flac,
             "opus" => Kind::Opus,
             _ => Kind::Mp3,
         };
-        self.doc = Some(Doc::new(name, t));
+        if recorded {
+            // so that it counts as unsaved
+            let mut d = Doc::new(name, Track::silence(track.rate, track.channels, 0));
+            d.edit("record", track, None, 0);
+            self.doc = Some(d);
+        } else {
+            self.doc = Some(Doc::new(name, track));
+        }
     }
 
     fn stop(&mut self) {
@@ -451,8 +480,8 @@ impl App {
                 };
                 return self.theme.apply(ctx);
             }
-            Act::Record => return self.record(),
-            Act::Play if self.rec.is_some() => return self.record(),
+            Act::Record => return self.record(ctx),
+            Act::Play if self.rec.is_some() => return self.record(ctx),
             // escape closes whatever is on top first
             Act::Clear if self.job.is_some() => return self.job = None,
             Act::Clear if self.help => return self.help = false,
@@ -497,7 +526,7 @@ impl App {
                     self.export.name = d.stem().to_string();
                 }
                 self.export.only_sel = false;
-                self.export.open = true;
+                (self.export.open, self.export.fresh) = (true, true);
             }
             Act::SelectAll => d.select(0, d.track.len()),
             Act::Clear => d.sel = None,
@@ -603,28 +632,26 @@ impl App {
         self.start(ctx, "pasting".into(), move |tick| async move { Ok(Msg::Fits(effects::fit(&tick, clip, rate, channels).await?, at)) });
     }
 
-    fn record(&mut self) {
-        self.stop();
+    fn record(&mut self, ctx: &egui::Context) {
         let Some(r) = self.rec.take() else {
-            match Recorder::start() {
-                Ok(r) => (self.rec, self.tool, self.export.open) = (Some(r), None, false),
-                Err(e) => self.say(e, true),
+            // whatever is running would end up in the wrong place
+            if self.job.is_none() {
+                self.stop();
+                match Recorder::start() {
+                    Ok(r) => (self.rec, self.tool, self.export.open) = (Some(r), None, false),
+                    Err(e) => self.say(e, true),
+                }
             }
             return;
         };
-        let Some(s) = r.finish() else { return self.say("nothing was recorded", true) };
-        let t = Track::from_source(s);
-        match &self.doc {
-            Some(d) if !d.track.is_empty() => self.ask = Some(Ask::Where("the recording".into(), t)),
-            _ => {
-                let empty = Track::silence(t.rate, t.channels, 0);
-                let mut d = Doc::new("recording", empty);
-                // so that it counts as unsaved
-                d.edit("record", t, None, 0);
-                self.doc = Some(d);
-                self.export.name.clear();
-            }
+        match r.finish() {
+            Some(s) => self.recorded(ctx, s),
+            None => self.say("nothing was recorded", true),
         }
+    }
+
+    pub fn recorded(&mut self, ctx: &egui::Context, s: Source) {
+        self.arrive(ctx, New { name: "recording".into(), track: Track::from_source(s), recorded: true });
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
@@ -646,6 +673,7 @@ impl App {
                 let bytes = encode::encode(&tick, &what.0, what.1.clone(), format, &what.3).await?;
                 Ok(Msg::Download(shown, what, bytes))
             });
+            self.saving = true;
         }
     }
 
@@ -660,22 +688,34 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() || self.ask.is_some() {
+        if ctx.text_edit_focused() || self.ask.is_some() || self.leave.is_some() {
             return;
         }
-        let events = ctx.input(|i| i.events.clone());
-        for e in events {
+        // nobody can see what would change behind these
+        let covered = self.help || self.export.open;
+        // the tab key can hand the plain keys to a button
+        let taken = ctx.egui_wants_keyboard_input();
+        let mut acts = vec![];
+        for e in ctx.input(|i| i.events.clone()) {
             match e {
-                egui::Event::Copy => self.act(ctx, Act::Copy),
-                egui::Event::Cut => self.act(ctx, Act::Cut),
-                egui::Event::Paste(_) => self.act(ctx, Act::Paste),
+                egui::Event::Copy => acts.push(Act::Copy),
+                egui::Event::Cut => acts.push(Act::Cut),
+                egui::Event::Paste(_) => acts.push(Act::Paste),
                 _ => {}
             }
         }
         for (m, k, a) in KEYS {
-            if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(*m, *k))) {
-                self.act(ctx, *a);
+            if !(taken && *m == NONE) && ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(*m, *k))) {
+                acts.push(*a);
             }
+        }
+        for a in acts {
+            if !covered || matches!(a, Act::Clear | Act::Help | Act::Play) {
+                self.act(ctx, a);
+            }
+        }
+        if covered || taken {
+            return;
         }
         // the arrows move the cursor, or the end of the selection with shift
         let (left, right, shift) = ctx.input(|i| (i.num_presses(Key::ArrowLeft), i.num_presses(Key::ArrowRight), i.modifiers.shift));
@@ -707,10 +747,9 @@ impl App {
         #[cfg(not(target_arch = "wasm32"))]
         if ctx.input(|i| i.viewport().close_requested()) && !self.may_close && self.unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.ask = Some(Ask::Close);
+            self.leave = Some(Leave::Window);
         }
-        #[cfg(target_arch = "wasm32")]
-        platform::guard_tab(self.unsaved());
+        platform::guard(self.unsaved());
         if let Some((theirs, changes)) = &mut self.desktop
             && let Some(t) = changes.try_iter().last()
         {
@@ -730,7 +769,9 @@ impl App {
         } else if self.doc.is_some() {
             Panel::bottom("tools").exact_size(68.0).frame(bar(t.panel)).show_separator_line(false).show(ui, |ui| self.tools(ui));
             Panel::bottom("transport").exact_size(50.0).frame(bar(t.panel)).show_separator_line(false).show(ui, |ui| self.transport(ui));
-            Panel::top("overview").exact_size(58.0).frame(bar(t.bg)).show_separator_line(false).show(ui, |ui| self.overview(ui));
+            if !low(&ctx) {
+                Panel::top("overview").exact_size(58.0).frame(bar(t.bg)).show_separator_line(false).show(ui, |ui| self.overview(ui));
+            }
             self.wave(ui);
         } else {
             self.welcome(ui);
@@ -744,7 +785,10 @@ impl App {
     }
 
     fn unsaved(&self) -> bool {
-        self.rec.is_some() || self.doc.as_ref().is_some_and(Doc::changed)
+        self.rec.is_some()
+            || self.saving && self.job.is_some()
+            || self.ask.as_ref().is_some_and(|new| new.recorded)
+            || self.doc.as_ref().is_some_and(Doc::changed)
     }
 
     fn top(&mut self, ui: &mut Ui) {
@@ -809,7 +853,18 @@ impl App {
         let mut open = x.open;
         let mut go = false;
         panel(&t, r, &mut open, RectAlign::BOTTOM_END, 300.0, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut x.name).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 7)).font(font(14.0)));
+            let name = egui::TextEdit::singleline(&mut x.name)
+                .desired_width(f32::INFINITY)
+                .margin(Margin::symmetric(10, 7))
+                .font(font(14.0))
+                .show(ui);
+            // on a phone this would bring up the keyboard
+            if std::mem::take(&mut x.fresh) && !ui.input(|i| i.has_touch_screen()) {
+                name.response.request_focus();
+                let mut all = name.state;
+                all.cursor.set_char_range(Some(CCursorRange::select_all(&name.galley)));
+                all.store(ui.ctx(), name.response.id);
+            }
             ui.add_space(2.0);
             w::choose(ui, &t, &mut x.kind, &[(Kind::Mp3, "mp3"), (Kind::Wav, "wav"), (Kind::Flac, "flac"), (Kind::Opus, "opus")]);
             match x.kind {
@@ -858,6 +913,7 @@ impl App {
         let now = at.filter(|_| !self.preview).unwrap_or(d.cursor as f64) / rate;
         let total = d.track.seconds();
         let sel = d.sel.clone();
+        let free = self.job.is_none();
         let (wide, narrow) = (ui.available_width() > 760.0, ui.available_width() < 480.0);
         let mut hit = None;
         ui.horizontal_centered(|ui| {
@@ -882,7 +938,7 @@ impl App {
                 }
             };
             one(ui, icons::REPEAT, "play in a loop", "L", self.looped, Act::Loop);
-            one(ui, icons::MICROPHONE, "record", "R", false, Act::Record);
+            ui.add_enabled_ui(free, |ui| one(ui, icons::MICROPHONE, "record", "R", false, Act::Record));
             ui.add_space(8.0);
             ui.label(RichText::new(clock(now, 2)).font(mono(19.0)));
             if !narrow {
@@ -1409,7 +1465,7 @@ impl App {
         let Some(rec) = &self.rec else { return };
         if let Some(e) = rec.error() {
             // keeps what there is
-            self.record();
+            self.record(&ctx);
             return self.say(e, true);
         }
         let r = ui.available_rect_before_wrap();
@@ -1443,7 +1499,7 @@ impl App {
     fn over(&mut self, ctx: &egui::Context) {
         let t = self.theme;
         let screen = ctx.content_rect();
-        let high = screen.top() + if self.doc.is_some() { 144.0 } else { 66.0 };
+        let high = screen.top() + if self.doc.is_some() && !low(ctx) { 144.0 } else { 66.0 };
         let card = |ui: &Ui| {
             Frame::new()
                 .fill(t.panel)
@@ -1520,57 +1576,78 @@ impl App {
     }
 
     fn questions(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.leave == Some(Leave::Window) && !self.unsaved() {
+            // it only had to wait for the file
+            return self.close(ctx);
+        }
         let t = self.theme;
-        let Some(ask) = self.ask.take() else { return };
-        let mut pick = None;
-        let (title, text, answers): (_, String, &[(&str, bool)]) = match &ask {
-            Ask::Where(name, clip) => (
-                "where should it go?",
-                format!("{name}, {}", span(clip.seconds())),
-                &[("at the cursor", true), ("at the end", false), ("on its own", false), ("cancel", false)],
-            ),
-            #[cfg(not(target_arch = "wasm32"))]
-            Ask::Close => {
-                ("close without saving?", "your changes are not saved yet.".into(), &[("keep editing", true), ("close anyway", false)])
+        let recorded = self.ask.as_ref().is_some_and(|new| new.recorded);
+        let (title, text, answers) = match (self.leave, &self.ask) {
+            (Some(_), _) => {
+                let text =
+                    if self.saving && self.job.is_some() { "a file is still being saved." } else { "your changes are not saved yet." };
+                ("close without saving?", text.to_string(), vec!["keep editing", "close anyway"])
             }
+            (None, Some(new)) => {
+                let selected = self.doc.as_ref().is_some_and(|d| d.sel.is_some());
+                let here = if selected { "after the selection" } else { "at the cursor" };
+                let no = if recorded { "throw it away" } else { "cancel" };
+                let text = format!("{}, {}", new.name, span(new.track.seconds()));
+                ("where should it go?", text, vec![here, "at the end", "on its own", no])
+            }
+            _ => return,
         };
+        let mut pick = None;
         let m = egui::Modal::new(Id::unique("ask")).frame(card_frame(&t)).show(ctx, |ui| {
             ui.label(RichText::new(title).font(egui::FontId::new(18.0, theme::bold())));
             ui.add_space(2.0);
             ui.label(RichText::new(text).size(13.5).color(t.soft));
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                for (i, (label, strong)) in answers.iter().enumerate() {
-                    if w::button(ui, &t, "", label, *strong).clicked() || *strong && enter(ui) {
+            ui.horizontal_wrapped(|ui| {
+                for (i, label) in answers.iter().enumerate() {
+                    if w::button(ui, &t, "", label, i == 0).clicked() || i == 0 && enter(ui) {
                         pick = Some(i);
                     }
                 }
             });
         });
-        match (ask, pick) {
-            (_, None) if m.should_close() => {}
-            (ask, None) => self.ask = Some(ask),
-            (Ask::Where(name, clip), Some(i)) => {
-                let Some(d) = &self.doc else { return };
-                let len = d.track.len();
-                match i {
-                    0 => {
-                        let at = d.sel.clone().unwrap_or(d.cursor..d.cursor);
-                        self.insert(ctx, clip, at);
-                    }
-                    1 => self.insert(ctx, clip, len..len),
-                    2 => self.show_doc(ctx, name, clip),
-                    _ => {}
+        // a click next to the question means no, but nobody should lose a recording that way
+        let no = answers.len() - 1;
+        if pick.is_none() && m.should_close() && self.leave.is_none() && !recorded {
+            pick = Some(no);
+        }
+        match (self.leave, pick) {
+            (Some(_), None) if m.should_close() => self.leave = None,
+            (_, None) => {}
+            (Some(_), Some(0)) => self.leave = None,
+            (Some(Leave::File), _) => {
+                self.leave = None;
+                if let Some(new) = self.ask.take() {
+                    self.show_new(ctx, new);
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            (Ask::Close, Some(i)) => {
-                if i == 1 {
-                    self.may_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+            (Some(Leave::Window), _) => self.close(ctx),
+            (None, Some(2)) if self.doc.as_ref().is_some_and(Doc::changed) => self.leave = Some(Leave::File),
+            (None, Some(i)) => {
+                let (Some(new), Some(d)) = (self.ask.take(), &self.doc) else { return };
+                let at = match i {
+                    0 => d.sel.as_ref().map_or(d.cursor, |s| s.end),
+                    1 => d.track.len(),
+                    2 => return self.show_new(ctx, new),
+                    _ => return,
+                };
+                self.insert(ctx, new.track, at..at);
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close(&mut self, ctx: &egui::Context) {
+        self.leave = None;
+        self.may_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 }
 
@@ -1608,6 +1685,11 @@ impl eframe::App for App {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(&mut *self)
     }
+}
+
+/// a phone on its side, for example. there the sound needs all the room.
+fn low(ctx: &egui::Context) -> bool {
+    ctx.content_rect().height() < 360.0
 }
 
 fn card_frame(t: &Theme) -> Frame {

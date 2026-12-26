@@ -34,4 +34,16 @@ press 'keystroke return'
 look 8-open-dialog
 press 'keystroke return'
 look 9-opened
-kill $app
+press 'keystroke return'
+press 'keystroke "q" using command down'
+look 10-quit
+kill -0 $app
+# keeps editing, takes the change back, and then there is nothing to ask
+press 'keystroke return'
+press 'keystroke "z" using command down'
+press 'keystroke "q" using command down'
+sleep 2
+if kill -0 $app 2> /dev/null; then
+  echo "it did not quit"
+  exit 1
+fi
