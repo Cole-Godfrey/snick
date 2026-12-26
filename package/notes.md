@@ -1,3 +1,12 @@
+it edits videos now. when you cut the sound, the picture is cut along with it and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before. you see the picture while you work.
+
+also new:
+
+- it works from a terminal without a window, for example `snick talk.mp4 -o short.mp4 --clean --pauses`
+- it saves m4a too, and mp3, m4a and flac files keep their title, artist and cover
+- it opens he-aac and surround sound, and in the browser videos of several gigabytes
+- file dialogs don't freeze the window on linux any more, and an unsaved recording can't get lost by accident
+
 | | |
 | --- | --- |
 | mac | `snick-mac.zip`. it isn't signed, so the first time you have to allow it in system settings, under privacy & security |
