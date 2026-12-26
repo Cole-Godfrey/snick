@@ -505,15 +505,16 @@ mod web {
         fresh: Rc<Cell<bool>>,
         broken: Rc<Cell<bool>>,
         heard: [Closure<dyn FnMut()>; 2],
+        safari: bool,
     }
 
     struct Player {
         video: HtmlVideoElement,
         /// where it was told to go
         asked: f64,
-        /// safari has nothing to show of a video that never played. there it plays for a moment first.
+        /// whether something could be drawn of it yet, and how often that was tried
         awake: bool,
-        woken: Option<f64>,
+        tries: u32,
         /// called when there is something new to see
         call: js_sys::Function,
     }
@@ -583,14 +584,16 @@ mod web {
                 page.body()?.append_child(&video).ok()?;
                 video.set_src(&url);
                 let call = heard[0].as_ref().unchecked_ref::<js_sys::Function>().clone();
-                Some(Player { video, asked: 0.0, awake: false, woken: None, call })
+                Some(Player { video, asked: 0.0, awake: false, tries: 0, call })
             };
             let players = [player()?, player()?];
             let canvas: HtmlCanvasElement = page.create_element("canvas").ok()?.unchecked_into();
             let how = js_sys::Object::new();
             js_sys::Reflect::set(&how, &"willReadFrequently".into(), &JsValue::TRUE).ok()?;
             let brush = canvas.get_context_with_context_options("2d", &how).ok()??.unchecked_into();
-            Some(Screen { players, url, canvas, brush, image: None, drawn: 0.0, fresh, broken, heard })
+            let maker = js_sys::Reflect::get(&web_sys::window()?.navigator(), &"vendor".into()).ok()?;
+            let safari = maker.as_string().is_some_and(|m| m.contains("Apple"));
+            Some(Screen { players, url, canvas, brush, image: None, drawn: 0.0, fresh, broken, heard, safari })
         }
 
         /// nothing as long as there is no picture
@@ -602,26 +605,27 @@ mod web {
 
         /// whether the video can be drawn already
         fn wake(&mut self, ctx: &egui::Context) -> bool {
-            let now = ctx.input(|i| i.time);
             for p in self.players.iter_mut().filter(|p| !p.awake && p.ready()) {
-                self.brush.clear_rect(0.0, 0.0, 1.0, 1.0);
-                let _ = self.brush.draw_image_with_html_video_element_and_dw_and_dh(&p.video, 0.0, 0.0, 1.0, 1.0);
-                p.awake = self.brush.get_image_data(0.0, 0.0, 1.0, 1.0).is_ok_and(|d| d.data()[3] > 0);
-                if p.awake {
-                    if p.woken.is_some() {
+                // safari has nothing to show of a video that never played, and stands still for a second when it is asked.
+                // so there it plays for a moment first.
+                if self.safari && p.video.current_time() == 0.0 {
+                    p.play();
+                } else {
+                    self.brush.clear_rect(0.0, 0.0, 1.0, 1.0);
+                    let _ = self.brush.draw_image_with_html_video_element_and_dw_and_dh(&p.video, 0.0, 0.0, 1.0, 1.0);
+                    p.awake = self.brush.get_image_data(0.0, 0.0, 1.0, 1.0).is_ok_and(|d| d.data()[3] > 0);
+                    if p.awake && self.safari {
                         p.pause();
                         p.asked = f64::NAN;
                     }
-                    continue;
                 }
-                p.play();
-                if now - *p.woken.get_or_insert(now) > 4.0 {
-                    p.pause();
-                    self.broken.set(true);
+                p.tries += 1;
+                // it may not be allowed to play before somebody does something
+                if p.tries < 100 {
+                    ctx.request_repaint_after_secs(0.03);
                 }
-                ctx.request_repaint_after_secs(0.03);
             }
-            self.players[0].awake && !self.broken.get()
+            self.players[0].awake
         }
 
         pub fn follow(&mut self, ctx: &egui::Context, m: Moment, playing: bool, width: f32) {
