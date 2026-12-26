@@ -578,6 +578,9 @@ mod web {
                     video.add_event_listener_with_callback(name, heard[0].as_ref().unchecked_ref()).ok()?;
                 }
                 video.set_onerror(Some(heard[1].as_ref().unchecked_ref()));
+                // safari only plays videos that are on the page. this one is behind everything else
+                let _ = video.set_attribute("style", "position: fixed; left: 0; top: 0; width: 2px; height: 2px; z-index: -1");
+                page.body()?.append_child(&video).ok()?;
                 video.set_src(&url);
                 let call = heard[0].as_ref().unchecked_ref::<js_sys::Function>().clone();
                 Some(Player { video, asked: 0.0, awake: false, woken: None, call })
@@ -692,6 +695,7 @@ mod web {
                     let _ = p.video.remove_event_listener_with_callback(name, self.heard[0].as_ref().unchecked_ref());
                 }
                 p.pause();
+                p.video.remove();
                 let _ = p.video.remove_attribute("src");
                 p.video.load();
             }
