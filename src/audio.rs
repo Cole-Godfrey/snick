@@ -1,5 +1,8 @@
 //! loaded sound. it never changes: edits only point into it, which is why they are instant.
 
+use crate::tags::Tags;
+use std::sync::Arc;
+
 /// samples per bin on the finest level of the overview
 pub const BIN: usize = 256;
 const FAN: usize = 4;
@@ -94,6 +97,7 @@ struct Channel {
 
 pub struct Source {
     pub rate: u32,
+    pub tags: Arc<Tags>,
     len: usize,
     ch: Vec<Channel>,
 }
@@ -246,7 +250,7 @@ impl Builder {
         debug_assert!(self.ch.iter().all(|c| c.blocks.len() * BLOCK + c.open.len() == len));
         self.ch.iter_mut().for_each(|c| c.close(self.tight));
         let ch = self.ch.into_iter().map(|c| Channel { blocks: c.blocks, levels: levels(c.fine) }).collect();
-        Source { rate: self.rate, len, ch }
+        Source { rate: self.rate, tags: Default::default(), len, ch }
     }
 }
 

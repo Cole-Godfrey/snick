@@ -4,6 +4,7 @@ use crate::{
     audio::BLOCK,
     dsp::Resampler,
     job::{Fail, Tick},
+    tags::Tags,
     track::Track,
 };
 use std::ops::Range;
@@ -48,15 +49,15 @@ impl Format {
     }
 }
 
-pub async fn encode(tick: &Tick, t: &Track, r: Range<usize>, f: Format) -> Result<Vec<u8>, Fail> {
+pub async fn encode(tick: &Tick, t: &Track, r: Range<usize>, f: Format, tags: &Tags) -> Result<Vec<u8>, Fail> {
     if r.is_empty() {
         return Err(Fail::because("there is nothing to save"));
     }
     match f {
         Format::Wav { bits } => wav(tick, t, r, bits).await,
-        Format::Flac { bits } => flac(tick, t, r, bits).await,
-        Format::Mp3 { kbps } => mp3(tick, t, r, kbps).await,
-        Format::Opus { kbps } => opus(tick, t, r, kbps).await,
+        Format::Flac { bits } => flac(tick, t, r, bits, tags).await,
+        Format::Mp3 { kbps } => mp3(tick, t, r, kbps, tags).await,
+        Format::Opus { kbps } => opus(tick, t, r, kbps, tags).await,
     }
 }
 
@@ -149,10 +150,10 @@ async fn wav(tick: &Tick, t: &Track, r: Range<usize>, bits: u32) -> Result<Vec<u
     Ok(o)
 }
 
-async fn flac(tick: &Tick, t: &Track, r: Range<usize>, bits: u32) -> Result<Vec<u8>, Fail> {
+async fn flac(tick: &Tick, t: &Track, r: Range<usize>, bits: u32, tags: &Tags) -> Result<Vec<u8>, Fail> {
     use flacenc::{
         bitsink::ByteSink,
-        component::{BitRepr, Stream},
+        component::{BitRepr, MetadataBlockData, Stream},
         error::Verify,
         source::{Context, Fill, FrameBuf},
     };
@@ -187,6 +188,11 @@ async fn flac(tick: &Tick, t: &Track, r: Range<usize>, bits: u32) -> Result<Vec<
     info.set_block_sizes(SIZE, SIZE).map_err(fail)?;
     info.set_total_samples(n);
     info.set_md5_digest(&sum.md5_digest());
+    for (kind, data) in [(4, Some(tags.comments())), (6, tags.picture())] {
+        if let Some(data) = data {
+            stream.add_metadata_block(MetadataBlockData::new_unknown(kind, &data).map_err(fail)?);
+        }
+    }
     let mut o = ByteSink::new();
     stream.write(&mut o).map_err(fail)?;
     let mut o = o.into_inner();
@@ -220,7 +226,7 @@ impl<'a> Feed<'a> {
     }
 }
 
-async fn mp3(tick: &Tick, t: &Track, r: Range<usize>, kbps: u32) -> Result<Vec<u8>, Fail> {
+async fn mp3(tick: &Tick, t: &Track, r: Range<usize>, kbps: u32, tags: &Tags) -> Result<Vec<u8>, Fail> {
     use shine_rs::{Mp3Encoder, Mp3EncoderConfig, StereoMode};
     let rate = match t.rate {
         r @ (44_100 | 48_000) => r,
@@ -252,7 +258,8 @@ async fn mp3(tick: &Tick, t: &Track, r: Range<usize>, kbps: u32) -> Result<Vec<u
         tick.at(k as f32 / frames as f32).await?;
     }
     o.extend_from_slice(&e.finish().map_err(Fail::because)?);
-    let mut all = mp3_info(&o, ch, rate, kbps, frames, DELAY, frames * 1152 - DELAY - x.len);
+    let mut all = tags.id3();
+    all.extend(mp3_info(&o, ch, rate, kbps, frames, DELAY, frames * 1152 - DELAY - x.len));
     all.extend_from_slice(&o);
     Ok(all)
 }
@@ -289,7 +296,7 @@ fn mp3_info(sound: &[u8], ch: usize, rate: u32, kbps: u32, frames: usize, delay:
     f
 }
 
-async fn opus(tick: &Tick, t: &Track, r: Range<usize>, kbps: u32) -> Result<Vec<u8>, Fail> {
+async fn opus(tick: &Tick, t: &Track, r: Range<usize>, kbps: u32, tags: &Tags) -> Result<Vec<u8>, Fail> {
     let x = Feed::new(t, r, 48_000);
     let ch = t.channels;
     let mut e = opus_rs::OpusEncoder::new(48_000, ch, opus_rs::Application::Audio).map_err(Fail::because)?;
@@ -303,11 +310,7 @@ async fn opus(tick: &Tick, t: &Track, r: Range<usize>, kbps: u32) -> Result<Vec<
     head.extend_from_slice(&t.rate.to_le_bytes());
     head.extend_from_slice(&[0, 0, 0]);
     o.page(&[head], 0, 2);
-    let mut tags = b"OpusTags".to_vec();
-    tags.extend_from_slice(&5u32.to_le_bytes());
-    tags.extend_from_slice(b"snick");
-    tags.extend_from_slice(&0u32.to_le_bytes());
-    o.page(&[tags], 0, 0);
+    o.page(&[[b"OpusTags", &tags.comments()[..]].concat()], 0, 0);
 
     let total = x.len + skip;
     let mut frame = vec![0.0; 960 * ch];

@@ -5,6 +5,7 @@ use snick::{
     decode,
     encode::{Format, encode},
     job::{Fail, Tick, wait},
+    tags::Tags,
     track::Track,
 };
 use std::io::Cursor;
@@ -56,7 +57,7 @@ fn every_format_survives_a_round_trip() {
             (Format::Mp3 { kbps: 192 }, 30.0),
             (Format::Opus { kbps: 128 }, 20.0),
         ] {
-            let bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f)).unwrap();
+            let bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f, &Tags::default())).unwrap();
             let back = open(bytes, &format!("x.{}", f.ending())).unwrap();
             assert_eq!(back.channels, channels, "{f:?}");
             if back.rate == rate {
@@ -75,7 +76,7 @@ fn unusual_rates_can_be_saved_too() {
     for rate in [8_000, 22_050, 96_000] {
         let t = song(rate, 1);
         for f in [Format::Mp3 { kbps: 128 }, Format::Opus { kbps: 64 }] {
-            let bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f)).unwrap();
+            let bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f, &Tags::default())).unwrap();
             let back = open(bytes, "x").unwrap();
             assert_eq!(back.len(), back.rate as usize * 3, "{f:?} at {rate}");
         }
@@ -85,10 +86,33 @@ fn unusual_rates_can_be_saved_too() {
 #[test]
 fn sixteen_bit_files_come_out_exactly_as_they_went_in() {
     let t = song(44_100, 2);
-    let first = wait(encode(&Tick::quiet(), &t, 0..t.len(), Format::Wav { bits: 16 })).unwrap();
+    let first = wait(encode(&Tick::quiet(), &t, 0..t.len(), Format::Wav { bits: 16 }, &Tags::default())).unwrap();
     let again = open(first.clone(), "x.wav").unwrap();
-    let second = wait(encode(&Tick::quiet(), &again, 0..again.len(), Format::Wav { bits: 16 })).unwrap();
+    let second = wait(encode(&Tick::quiet(), &again, 0..again.len(), Format::Wav { bits: 16 }, &Tags::default())).unwrap();
     assert!(first == second);
+}
+
+#[test]
+fn title_and_cover_stay_when_saving() {
+    let text = vec![
+        ("TITLE", "für elise".to_string()),
+        ("ARTIST", "a".into()),
+        ("TRACKNUMBER", "3".into()),
+        ("TRACKTOTAL", "12".into()),
+        ("DATE", "1810".into()),
+        ("COMMENT", "🎹 x".into()),
+    ];
+    let tags = Tags { text, cover: Some(("image/png".into(), b"\x89PNG\r\n\x1a\n".repeat(9000))) };
+    let t = song(44_100, 1);
+    for f in [Format::Mp3 { kbps: 128 }, Format::Flac { bits: 16 }, Format::Opus { kbps: 64 }] {
+        let bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f, &tags)).unwrap();
+        let back = open(bytes, &format!("x.{}", f.ending())).unwrap();
+        let got = back.sources().next().unwrap().tags.clone();
+        assert_eq!(got.text, tags.text, "{f:?}");
+        let has_cover = !matches!(f, Format::Opus { .. });
+        assert_eq!(got.cover, tags.cover.clone().filter(|_| has_cover), "{f:?}");
+        assert_eq!(back.len(), (t.seconds() * back.rate as f64).round() as usize, "{f:?}");
+    }
 }
 
 #[test]
@@ -102,7 +126,7 @@ fn junk_is_refused_politely() {
 fn a_file_that_was_cut_off_opens_as_far_as_it_goes() {
     let t = song(44_100, 2);
     for f in [Format::Flac { bits: 16 }, Format::Mp3 { kbps: 192 }, Format::Wav { bits: 16 }] {
-        let mut bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f)).unwrap();
+        let mut bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f, &Tags::default())).unwrap();
         bytes.truncate(bytes.len() / 2);
         let back = open(bytes, &format!("x.{}", f.ending())).unwrap();
         assert!(back.seconds() > 1.2, "{f:?}: {}", back.seconds());

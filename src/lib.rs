@@ -10,6 +10,7 @@ pub mod job;
 pub mod platform;
 pub mod player;
 pub mod record;
+pub mod tags;
 pub mod theme;
 pub mod track;
 pub mod wave;

@@ -1,6 +1,6 @@
 //! an open file: the track, what is selected, and everything that can be undone
 
-use crate::{track::Track, wave::View};
+use crate::{tags::Tags, track::Track, wave::View};
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
 /// how much sound may be kept in memory before the oldest steps are forgotten
@@ -16,6 +16,7 @@ struct Step {
 
 pub struct Doc {
     pub name: String,
+    pub tags: Arc<Tags>,
     pub track: Track,
     pub sel: Option<Range<usize>>,
     pub cursor: usize,
@@ -31,8 +32,10 @@ pub struct Doc {
 
 impl Doc {
     pub fn new(name: impl Into<String>, track: Track) -> Self {
+        let tags = track.sources().next().map(|s| s.tags.clone()).unwrap_or_default();
         Doc {
             name: name.into(),
+            tags,
             saved: track.clone(),
             track,
             sel: None,

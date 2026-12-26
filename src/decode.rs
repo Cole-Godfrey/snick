@@ -3,6 +3,7 @@
 use crate::{
     audio::{Builder, Source},
     job::{Fail, Tick},
+    tags::Tags,
 };
 use symphonia::core::{
     codecs::audio::{AudioDecoderOptions, well_known::*},
@@ -98,7 +99,9 @@ pub async fn open(tick: &Tick, data: Box<dyn MediaSource>, name: &str) -> Result
         }
     }
     let out = out.filter(|b| !b.is_empty()).ok_or_else(|| Fail::because("there is no sound in this file"))?;
-    Ok(out.finish())
+    let mut sound = out.finish();
+    sound.tags = Tags::read(format.metadata()).into();
+    Ok(sound)
 }
 
 fn to_stereo(ch: &[Vec<f32>]) -> Vec<Vec<f32>> {

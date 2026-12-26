@@ -11,6 +11,7 @@ use crate::{
     platform::{self, Input},
     player::Player,
     record::Recorder,
+    tags::Tags,
     theme::{self, Theme},
     track::Track,
     wave::{self, Cache, Look, Spectrum, View},
@@ -20,7 +21,11 @@ use egui::{
     Align2, Area, Color32, CornerRadius, CursorIcon, Frame, Id, Key, KeyboardShortcut, Margin, Modifiers, Order, Panel, PointerButton,
     Popup, PopupCloseBehavior, Pos2, Rect, RectAlign, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use std::{future::Future, ops::Range, sync::mpsc};
+use std::{
+    future::Future,
+    ops::Range,
+    sync::{Arc, mpsc},
+};
 
 const SAMPLE: &[u8] = include_bytes!("../assets/moon.opus");
 const HOME: &str = "https://github.com/Cole-Godfrey/snick";
@@ -102,10 +107,10 @@ enum Msg {
 }
 
 /// what to save
-type Wanted = (Track, Range<usize>, Format);
+type Wanted = (Track, Range<usize>, Format, Arc<Tags>);
 
 /// the track, unless only a part of it was saved
-fn whole((t, r, _): Wanted) -> Option<Track> {
+fn whole((t, r, ..): Wanted) -> Option<Track> {
     (r == (0..t.len())).then_some(t)
 }
 
@@ -370,7 +375,7 @@ impl App {
             Ok(Msg::SaveTo(path, what)) => {
                 let shown = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 self.start(ctx, format!("saving {shown}"), move |tick| async move {
-                    let bytes = encode::encode(&tick, &what.0, what.1.clone(), what.2).await?;
+                    let bytes = encode::encode(&tick, &what.0, what.1.clone(), what.2, &what.3).await?;
                     std::fs::write(&path, bytes).map_err(|e| Fail::because(format!("could not save: {e}")))?;
                     Ok(Msg::Saved(shown, whole(what)))
                 });
@@ -627,7 +632,7 @@ impl App {
         let Some(d) = &self.doc else { return };
         let x = &self.export;
         let format = self.format();
-        let what = (d.track.clone(), if x.only_sel { d.target() } else { 0..d.track.len() }, format);
+        let what = (d.track.clone(), if x.only_sel { d.target() } else { 0..d.track.len() }, format, d.tags.clone());
         let name = if x.name.trim().is_empty() { "sound".into() } else { x.name.trim().replace(['/', '\\', ':'], "-") };
         self.export.open = false;
         #[cfg(not(target_arch = "wasm32"))]
@@ -638,7 +643,7 @@ impl App {
         {
             let shown = format!("{name}.{}", format.ending());
             self.start(ctx, format!("saving {shown}"), move |tick| async move {
-                let bytes = encode::encode(&tick, &what.0, what.1.clone(), format).await?;
+                let bytes = encode::encode(&tick, &what.0, what.1.clone(), format, &what.3).await?;
                 Ok(Msg::Download(shown, what, bytes))
             });
         }

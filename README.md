@@ -27,7 +27,7 @@ it's for when audacity is too much and the websites are full of ads. open a file
 - colors show how high the sound is, from red for bass to turquoise for hiss. `s` shows the whole spectrum
 - on [omarchy](https://omarchy.org) it takes the colors of your theme ([eight of them](.github/themes.webp)) and changes along with it
 
-it opens wav, mp3, flac, ogg, opus, m4a, aiff and caf, and the sound of mp4, mov, mkv and webm videos. it saves mp3, wav, flac and opus.
+it opens wav, mp3, flac, ogg, opus, m4a, aiff and caf, and the sound of mp4, mov, mkv and webm videos. it saves mp3, wav, flac and opus. mp3 and flac files keep their title, artist and cover.
 
 ## keys
 
