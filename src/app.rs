@@ -178,6 +178,8 @@ pub struct App {
     set: Set,
     export: Export,
     anchor: Option<usize>,
+    /// what was selected before that, and where the cursor was
+    before: (Option<Range<usize>>, usize),
     spectrum: bool,
     /// of the waveform on screen
     width: f32,
@@ -227,6 +229,7 @@ impl App {
             },
             export: Export { open: false, name: String::new(), kind: Kind::Mp3, kbps: 192, bits: 16, only_sel: false },
             anchor: None,
+            before: (None, 0),
             spectrum: false,
             width: 1000.0,
             pics: Default::default(),
@@ -1094,12 +1097,13 @@ impl App {
         }
 
         // selecting
+        let reach = if ctx.input(|i| i.any_touches()) { 18.0 } else { 7.0 };
         let spot = |v: &View, x: f32| v.sample(r, x).round().clamp(0.0, len as f64) as usize;
         let edge = |v: &View, x: f32, sel: &Option<Range<usize>>| {
             let s = sel.as_ref()?;
             let (a, b) = ((v.x(r, s.start as f64) - x).abs(), (v.x(r, s.end as f64) - x).abs());
             // the far end stays where it is
-            (a.min(b) < 7.0).then_some(if a < b { s.end } else { s.start })
+            (a.min(b) < reach).then_some(if a < b { s.end } else { s.start })
         };
         let mut seek = None;
         let shift = ctx.input(|i| i.modifiers.shift);
@@ -1108,6 +1112,12 @@ impl App {
         {
             let far = d.sel.as_ref().map_or(d.cursor, |s| s.start);
             self.anchor = Some(edge(&v, p.x, &d.sel).unwrap_or(if shift { far } else { spot(&v, p.x) }));
+            self.before = (d.sel.clone(), d.cursor);
+        }
+        // a second finger means that the first one was not selecting anything
+        if self.anchor.is_some() && ctx.input(|i| i.multi_touch().is_some()) {
+            self.anchor = None;
+            (d.sel, d.cursor) = self.before.clone();
         }
         if let (Some(a), Some(p)) = (self.anchor, resp.interact_pointer_pos()) {
             let over = (p.x - r.right()).max(0.0) + (p.x - r.left()).min(0.0);
@@ -1317,8 +1327,11 @@ impl App {
             ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
                 ui.vertical_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let text = RichText::new("runs in this tab, nothing is uploaded. there is also a desktop version.").size(12.5);
-                    ui.hyperlink_to(text.color(t.faint), HOME);
+                    let text = match r.width() > 460.0 {
+                        true => "runs in this tab, nothing is uploaded. there is also a desktop version.",
+                        false => "runs in this tab, nothing is uploaded.",
+                    };
+                    ui.hyperlink_to(RichText::new(text).size(12.5).color(t.faint), HOME);
                 });
             });
         }
