@@ -68,9 +68,15 @@ pub async fn open(tick: &Tick, mut data: Box<dyn MediaSource>, name: &str) -> Re
         time - *start.get_or_insert(time)
     };
     // screen recorders leave out what was silent. how many samples are missing before a packet?
-    let gap = |due: f64, rate: u32, have: usize| {
-        let (n, rate) = (((due * rate as f64) as usize).saturating_sub(have), rate as usize);
-        if ["isomp4", "matroska"].contains(&kind) && (rate / 10..rate * 3600).contains(&n) { n } else { 0 }
+    // in a broken file it can look like that before every one, so all of it together has a limit, in seconds.
+    let mut limit = if ["isomp4", "matroska"].contains(&kind) { 4.0 * 3600.0 } else { 0.0 };
+    let mut gap = |due: f64, rate: u32, have: usize| {
+        let missing = due - have as f64 / rate as f64;
+        if !(0.1..=limit).contains(&missing) {
+            return 0;
+        }
+        limit -= missing;
+        (missing * rate as f64) as usize
     };
 
     if params.codec == CODEC_ID_OPUS {
