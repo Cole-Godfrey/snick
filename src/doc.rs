@@ -1,7 +1,11 @@
 //! an open file: the track, what is selected, and everything that can be undone
 
 use crate::{tags::Tags, track::Track, wave::View};
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+};
 
 /// how much sound may be kept in memory before the oldest steps are forgotten
 const ROOM: u64 = if cfg!(target_arch = "wasm32") { 2 << 30 } else { 8 << 30 };
@@ -67,10 +71,13 @@ impl Doc {
     }
 
     pub fn edit(&mut self, what: &'static str, track: Track, sel: Option<Range<usize>>, cursor: usize) {
+        // a cut only points at sound that is there already, so there is nothing to count
+        let old: HashSet<_> = self.track.sources().map(Arc::as_ptr).collect();
+        let more = track.sources().any(|s| !old.contains(&Arc::as_ptr(s)));
         self.undo.push(self.step(what));
         self.redo.clear();
         self.set(Step { what, track, sel, cursor });
-        while self.undo.len() > 1 && self.bytes() > ROOM {
+        while more && self.undo.len() > 1 && self.bytes() > ROOM {
             self.undo.remove(0);
         }
     }
