@@ -452,11 +452,11 @@ fn a_video_is_cut_along_with_its_sound() {
     assert!(t.sees("the picture stays exactly as it is"));
     t.0.get_by_label_contains("only the selection").click();
     t.wait();
-    assert!(t.sees("the picture is cut along with the sound"));
+    assert!(t.sees("the picture is cut without encoding it again"));
     t.key(Modifiers::NONE, Key::Escape);
     t.key(Modifiers::NONE, Key::Delete);
     t.key(Modifiers::COMMAND, Key::S);
-    assert!(t.sees("the picture is cut along with the sound"));
+    assert!(t.sees("the picture is cut without encoding it again"));
     t.click("m4a");
     assert!(!t.sees("the picture"));
     t.key(Modifiers::NONE, Key::Escape);
