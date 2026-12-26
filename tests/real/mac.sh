@@ -47,3 +47,10 @@ if kill -0 $app 2> /dev/null; then
   echo "it did not quit"
   exit 1
 fi
+
+"$1" assets/hammer.mp4 & app=$!
+sleep 6
+look 11-video
+press 'keystroke " "'
+look 12-video-playing
+kill $app

@@ -69,5 +69,13 @@ if ($name -eq "windows") {
   press "{ENTER}"
   look 8-opened
   if ($app.HasExited) { throw "it stopped" }
+  Stop-Process $app
+  $app = Start-Process $exe assets/hammer.mp4 -PassThru
+  sleep 8
+  $shell.AppActivate($app.Id)
+  look 9-video
+  press " "
+  look 10-video-playing
+  if ($app.HasExited) { throw "it stopped" }
 }
 Stop-Process $app -ErrorAction Continue

@@ -80,5 +80,17 @@ if [ "$on" = x11 ]; then
   look 8-opened
 fi
 kill $app
+
+$snick assets/hammer.mp4 & app=$!
+sleep 5
+look 9-video
+press End
+press space
+sleep 1
+look 10-video-end
+press Home
+press space
+look 11-video-playing
+kill $app
 echo "it ran until the end"
 kill $(jobs -p) 2> /dev/null || true

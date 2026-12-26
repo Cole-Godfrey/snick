@@ -1,6 +1,6 @@
 // uses the site a little in the three big browsers: node tests/real/browsers.mjs url
 import { chromium, firefox, webkit } from "playwright";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 
 mkdirSync("pictures", { recursive: true });
 let failed = false;
@@ -40,6 +40,31 @@ for (const kind of [chromium, firefox, webkit]) {
     await page.mouse.click(920, 208);
     const file = await download;
     console.log(name, "saved", file.suggestedFilename());
+
+    await page.goto("about:blank");
+    await page.goto(process.argv[2]);
+    await page.waitForFunction(() => !document.getElementById("loading"), null, { timeout: 60000 });
+    await page.waitForTimeout(2500);
+    await page.mouse.click(590, 583);
+    await page.waitForTimeout(6000);
+    await look("5-video");
+    await page.keyboard.press("Space");
+    await page.waitForTimeout(3000);
+    await look("6-video-playing");
+    await page.keyboard.press("Space");
+    // shorten pauses
+    await page.mouse.click(335, 676);
+    await page.waitForTimeout(800);
+    await look("7-video-pauses");
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(1500);
+    await page.mouse.click(1128, 25);
+    await page.waitForTimeout(800);
+    await look("8-video-saving");
+    const video = page.waitForEvent("download", { timeout: 60000 });
+    await page.keyboard.press("Enter");
+    const saved = await video;
+    console.log(name, "saved", saved.suggestedFilename(), statSync(await saved.path()).size, "bytes");
   } catch (e) {
     failed = true;
     console.log(name, "failed:", e.message.split("\n")[0]);
