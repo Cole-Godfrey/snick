@@ -388,6 +388,47 @@ fn a_low_window_works_too() {
 }
 
 #[test]
+fn the_picture_follows_the_cursor() {
+    let mut t = Test::new();
+    let film = include_bytes!("odd/numbers.mp4");
+    t.change(|app, ctx| app.load(ctx, Input::Bytes("numbers.mp4".into(), film[..].into())));
+    t.wait();
+    // waits until the picture shows a frame, there are 30 in a second
+    let shows = |t: &mut Test, frame: f64| {
+        for _ in 0..3000 {
+            t.0.step();
+            if t.app().screen.as_ref().unwrap().shown() == Some(frame as usize) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    };
+    assert!(shows(&mut t, 0.0));
+    let click = |t: &mut Test, x: f32| {
+        t.drag(pos2(x, 500.0), pos2(x, 500.0));
+        t.doc().cursor as f64 / t.doc().track.rate as f64
+    };
+    for x in [1000.0, 200.0, 640.0] {
+        let at = click(&mut t, x);
+        assert!(at > 0.5 && shows(&mut t, at * 30.0), "{at}");
+    }
+    // while selecting it shows the end that moves, then the start
+    t.drag(pos2(300.0, 500.0), pos2(500.0, 500.0));
+    let r = t.doc().sel.clone().unwrap();
+    let rate = t.doc().track.rate as f64;
+    assert!(shows(&mut t, r.start as f64 / rate * 30.0));
+    t.key(Modifiers::NONE, Key::Delete);
+    let at = click(&mut t, 800.0);
+    assert!(at * rate > r.start as f64 && shows(&mut t, (at + r.len() as f64 / rate) * 30.0));
+    // a file without a picture takes its place
+    t.load("a.wav", 2);
+    t.click("on its own");
+    t.click("close anyway");
+    assert!(t.app().screen.is_none());
+}
+
+#[test]
 fn a_video_is_cut_along_with_its_sound() {
     let folder = std::env::temp_dir().join(format!("snick-cut-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
@@ -399,7 +440,7 @@ fn a_video_is_cut_along_with_its_sound() {
     t.key(Modifiers::COMMAND, Key::S);
     assert!(t.sees("the picture stays exactly as it is"));
     t.key(Modifiers::NONE, Key::Escape);
-    t.drag(pos2(300.0, 300.0), pos2(400.0, 300.0));
+    t.drag(pos2(300.0, 500.0), pos2(400.0, 500.0));
     t.key(Modifiers::NONE, Key::M);
     t.key(Modifiers::COMMAND, Key::S);
     assert!(t.sees("the picture stays exactly as it is"));

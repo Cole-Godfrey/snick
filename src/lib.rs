@@ -14,6 +14,7 @@ pub mod movie;
 pub mod platform;
 pub mod player;
 pub mod record;
+pub mod screen;
 pub mod tags;
 pub mod theme;
 pub mod track;

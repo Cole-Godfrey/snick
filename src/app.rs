@@ -13,6 +13,7 @@ use crate::{
     platform::{self, Input},
     player::Player,
     record::Recorder,
+    screen::Screen,
     tags::Tags,
     theme::{self, Theme},
     track::Track,
@@ -241,6 +242,7 @@ pub struct App {
     preview: bool,
     looped: bool,
     rec: Option<Recorder>,
+    pub screen: Option<Screen>,
     job: Option<Job<Msg>>,
     /// the job writes a file
     saving: bool,
@@ -287,6 +289,7 @@ impl App {
             preview: false,
             looped: false,
             rec: None,
+            screen: None,
             job: None,
             saving: false,
             picks: mpsc::channel(),
@@ -475,6 +478,7 @@ impl App {
 
     fn show_new(&mut self, ctx: &egui::Context, New { name, track, film, recorded }: New) {
         self.stop();
+        self.screen = film.as_ref().and_then(|f| Screen::new(ctx, f));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} - snick")));
         self.export.name.clear();
         self.export.kind = match name.to_lowercase().rsplit('.').next().unwrap_or("") {
@@ -835,6 +839,17 @@ impl App {
             Panel::bottom("transport").exact_size(50.0).frame(bar(t.panel)).show_separator_line(false).show(ui, |ui| self.transport(ui));
             if !low(&ctx) {
                 Panel::top("overview").exact_size(58.0).frame(bar(t.bg)).show_separator_line(false).show(ui, |ui| self.overview(ui));
+            }
+            let room = ui.available_size();
+            if let Some(shape) = self.screen.as_ref().and_then(Screen::shape).filter(|_| room.y > 240.0) {
+                let most = (room.y - 120.0).min((room.x - 24.0) / shape + 14.0);
+                Panel::top("picture")
+                    .resizable(true)
+                    .default_size((room.y * 0.48).min(most))
+                    .size_range(60f32.min(most)..=most)
+                    .frame(bar(t.bg))
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.picture(ui, shape));
             }
             self.wave(ui);
         } else {
@@ -1258,6 +1273,46 @@ impl App {
         let x = all.x(r, at.unwrap_or(d.cursor as f64));
         p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, t.text));
         resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+
+    /// what the video shows at the playhead
+    fn picture(&mut self, ui: &mut Ui, shape: f32) {
+        let (t, ctx) = (self.theme, ui.ctx().clone());
+        let playing = self.player.position().filter(|_| !self.preview);
+        let full = ui.available_rect_before_wrap();
+        ui.allocate_rect(full, Sense::hover());
+        let (Some(d), Some(screen)) = (&self.doc, &mut self.screen) else { return };
+        let room = Rect::from_min_max(full.min, full.max - vec2(0.0, 14.0));
+        let size = vec2(room.width().min(room.height() * shape), room.height().min(room.width() / shape));
+        let r = Rect::from_center_size(room.center(), size);
+        let at = match (&d.sel, self.anchor) {
+            _ if playing.is_some() => playing.unwrap_or(0.0) as usize,
+            // while selecting it shows the end that moves
+            (Some(s), Some(a)) if a == s.start => s.end,
+            (Some(s), _) => s.start,
+            _ => d.cursor,
+        };
+        if let Some(m) = d.film.as_ref().and_then(|f| f.moment(&d.track, at)) {
+            screen.follow(&ctx, m, playing.is_some(), r.width() * ctx.pixels_per_point());
+        }
+        let p = ui.painter();
+        let round = CornerRadius::same(7);
+        match screen.image() {
+            Some(i) => {
+                let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+                p.add(egui::epaint::RectShape::filled(r, round, Color32::WHITE).with_texture(i, uv));
+            }
+            None => {
+                p.rect_filled(r, round, t.panel);
+            }
+        }
+        // the edge below can be moved
+        p.rect_filled(Rect::from_center_size(pos2(full.center().x, full.bottom() - 6.0), vec2(34.0, 3.0)), 2.0, t.line);
+        let b = ui.interact(r, ui.scope_id().with("picture"), Sense::click());
+        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "picture"));
+        if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            self.act(&ctx, Act::Play);
+        }
     }
 
     fn wave(&mut self, ui: &mut Ui) {

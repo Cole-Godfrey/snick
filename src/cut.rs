@@ -13,11 +13,11 @@ pub type Part = (f64, Option<(f64, f64)>);
 /// what would be seen for less than this many seconds is left out
 const BRIEF: f64 = 0.01;
 
-struct Frame {
-    data: Sample,
+pub struct Frame {
+    pub data: Sample,
     /// when it is shown, in steps of the track. the order can differ from the one they are decoded in.
-    shown: i64,
-    key: bool,
+    pub shown: i64,
+    pub key: bool,
 }
 
 /// a frame in the new video
@@ -245,7 +245,7 @@ pub fn keys(stbl: &[u8]) -> Option<Vec<i64>> {
     Some(frames(stbl)?.iter().filter(|f| f.key).map(|f| f.shown).collect())
 }
 
-fn frames(stbl: &[u8]) -> Option<Vec<Frame>> {
+pub fn frames(stbl: &[u8]) -> Option<Vec<Frame>> {
     let rows = |name| Some(find(stbl, &[name])?.get(8..)?.as_chunks::<4>().0);
     let mut later = match find(stbl, &[b"ctts"]) {
         Some(b) => b.get(8..)?.as_chunks::<8>().0.iter().map(|r| (u32_at(r, 0).unwrap_or(0), u32_at(r, 4).unwrap_or(0) as i32)).collect(),

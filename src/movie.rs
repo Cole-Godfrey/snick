@@ -9,7 +9,7 @@ use crate::{
     track::{Scene, Track},
 };
 use std::{
-    io::SeekFrom,
+    io::{Read, Seek, SeekFrom},
     ops::Range,
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -90,6 +90,19 @@ pub struct Film {
     /// how many samples of sound it had
     pub len: usize,
     pub ending: &'static str,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub reel: Option<std::sync::Arc<Reel>>,
+}
+
+/// what the picture has to show at some point of a track
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moment {
+    /// the second of the video, and how fast it goes on from there
+    pub at: f64,
+    pub speed: f64,
+    /// seconds of the track until it jumps, and to which second
+    pub left: f64,
+    pub then: Option<f64>,
 }
 
 impl Film {
@@ -97,8 +110,23 @@ impl Film {
         let name = input.name().to_lowercase();
         let ending = ["mov", "m4v"].into_iter().find(|e| name.ends_with(e)).unwrap_or("mp4");
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        Some(Film { input, sound: movie.sound, id, mark: movie.picture_mark()?, keys: movie.keys().unwrap_or_default(), len, ending })
+        Some(Film {
+            input,
+            sound: movie.sound,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            mark: movie.picture_mark()?,
+            keys: movie.keys().unwrap_or_default(),
+            len,
+            ending,
+            #[cfg(not(target_arch = "wasm32"))]
+            reel: movie.reel().map(Into::into),
+        })
+    }
+
+    pub fn moment(&self, t: &Track, at: usize) -> Option<Moment> {
+        let rate = t.rate as f64;
+        let (now, len, then) = t.moment(at, self.id)?;
+        Some(Moment { at: now.at, speed: now.step * rate, left: len as f64 / rate, then: then.map(|s| s.at) })
     }
 
     /// its sound, with every sample knowing where in the video it belongs
@@ -164,8 +192,9 @@ impl Film {
 pub struct Movie {
     /// the atom that says what kind of file this is
     ftyp: Vec<u8>,
-    /// what is in the one that describes everything else
+    /// what is in the one that describes everything else, and where in the file that is
     moov: Vec<u8>,
+    place: u64,
     size: u64,
     /// the track that was opened
     pub sound: u32,
@@ -187,12 +216,91 @@ pub struct Chunk {
     pub bit: Bit,
 }
 
+/// everything needed to show single frames of a picture
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Reel {
+    /// h265, or h264
+    pub newer: bool,
+    /// what the decoder has to know before the first frame
+    pub setup: Vec<u8>,
+    /// in the order they are decoded, and which of them come when they are shown
+    pub frames: Vec<cut::Frame>,
+    pub order: Vec<usize>,
+    scale: f64,
+    list: Vec<(Option<f64>, f64)>,
+    /// quarter turns to the right. phones do not turn the picture itself.
+    pub turns: u8,
+    /// how it should look after that
+    pub width: f32,
+    pub height: f32,
+    /// the numbers for its kind of colours, and whether black is 0 instead of 16
+    pub colours: Option<(u16, bool)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Reel {
+    /// which frame is on the screen at some second, counted in the order they are shown
+    pub fn nth(&self, second: f64) -> usize {
+        let mut place = second;
+        let mut begin = 0.0;
+        for &(start, len) in &self.list {
+            if let Some(s) = start {
+                place = s + (second - begin).clamp(0.0, len);
+            }
+            begin += len;
+            if second < begin {
+                break;
+            }
+        }
+        self.order.partition_point(|&i| self.frames[i].shown as f64 / self.scale <= place + 1e-6).saturating_sub(1)
+    }
+}
+
 /// chunks are made of these, for a video that is one frame each
 pub struct Sample {
     pub chunk: usize,
     pub bytes: Range<u64>,
     /// when it is decoded, in steps of the track
     pub time: i64,
+}
+
+/// a file in which some atoms are renamed, so that nobody looks into them.
+/// symphonia gives up on a whole file when there is something odd about the video in it.
+struct Hiding {
+    data: Box<dyn MediaSource>,
+    at: u64,
+    names: Vec<u64>,
+}
+
+impl Read for Hiding {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.data.read(buf)?;
+        let here = self.at..self.at + n as u64;
+        for name in &self.names {
+            for (at, b) in (*name..).zip(b"free").filter(|(at, _)| here.contains(at)) {
+                buf[(at - here.start) as usize] = *b;
+            }
+        }
+        self.at = here.end;
+        Ok(n)
+    }
+}
+
+impl Seek for Hiding {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.at = self.data.seek(to)?;
+        Ok(self.at)
+    }
+}
+
+impl MediaSource for Hiding {
+    fn is_seekable(&self) -> bool {
+        self.data.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.data.byte_len()
+    }
 }
 
 impl Movie {
@@ -218,7 +326,8 @@ impl Movie {
                 data.read_exact(&mut all).ok()?;
                 if name == b"moov" {
                     let moov = atoms(&all).next()?.body.to_vec();
-                    return Some(Movie { ftyp, moov, size, sound: 0 });
+                    let place = at + (all.len() - moov.len()) as u64;
+                    return Some(Movie { ftyp, moov, place, size, sound: 0 });
                 }
                 ftyp = all;
             } else if !name.iter().all(|c| c.is_ascii_graphic() || *c == b' ') {
@@ -240,6 +349,16 @@ impl Movie {
                 scale: u32_at(mdhd, if long(mdhd) { 20 } else { 12 })?.max(1) as f64,
             })
         })
+    }
+
+    /// the file as if there was only sound in it
+    pub fn only_sound(&self, data: Box<dyn MediaSource>) -> Box<dyn MediaSource> {
+        let others: Vec<Trak> = self.traks().filter(|t| t.kind != *b"soun").collect();
+        let settings = atoms(&self.moov).filter(|a| a.name == *b"mvex").flat_map(|a| atoms(a.body));
+        let settings = settings.filter(|a| u32_at(a.body, 4).is_some_and(|id| others.iter().any(|t| t.id == id)));
+        let all = others.iter().map(|t| t.atom).chain(settings);
+        let name = |a: Atom| self.place + (a.whole.as_ptr() as usize - self.moov.as_ptr() as usize) as u64 + 4;
+        Box::new(Hiding { data, at: 0, names: all.map(name).collect() })
     }
 
     fn scale(&self) -> Option<f64> {
@@ -324,6 +443,40 @@ impl Movie {
         let (trak, stbl) = self.pictures()?;
         let start = self.list(&trak).iter().find_map(|r| r.0).unwrap_or(0.0);
         Some(cut::keys(stbl)?.into_iter().map(|t| t as f64 / trak.scale - start).collect())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reel(&self) -> Option<Reel> {
+        let (trak, stbl) = self.pictures()?;
+        let entry = atoms(find(stbl, &[b"stsd"])?.get(8..)?).next()?;
+        let more = entry.body.get(78..)?;
+        let (newer, setup) = match find(more, &[b"avcC"]) {
+            Some(b) => (false, b),
+            None => (true, find(more, &[b"hvcC"])?),
+        };
+        let colours = find(more, &[b"colr"]).filter(|b| b.starts_with(b"nclx") || b.starts_with(b"nclc")).and_then(|b| {
+            let matrix = u16::from_be_bytes(*b.get(8..)?.first_chunk()?);
+            (matrix != 2).then_some((matrix, b.get(10).is_some_and(|f| f & 128 != 0)))
+        });
+        let tkhd = find(trak.atom.body, &[b"tkhd"])?;
+        let at = if tkhd.first() == Some(&1) { 52 } else { 40 };
+        let number = |k: usize| Some(u32_at(tkhd, at + k * 4)? as i32 as f32 / 65536.0);
+        let turns = match (number(0)?.round() as i32, number(1)?.round() as i32) {
+            (0, 1) => 1,
+            (-1, 0) => 2,
+            (0, -1) => 3,
+            _ => 0,
+        };
+        let (mut width, mut height) = (number(9)?, number(10)?);
+        if turns % 2 == 1 {
+            (width, height) = (height, width);
+        }
+        let frames = cut::frames(stbl)?;
+        let mut order: Vec<usize> = (0..frames.len()).collect();
+        order.sort_by_key(|&i| frames[i].shown);
+        let fits = !frames.is_empty() && width >= 1.0 && height >= 1.0;
+        let (setup, scale, list) = (setup.to_vec(), trak.scale, self.list(&trak));
+        fits.then_some(Reel { newer, setup, frames, order, scale, list, turns, width, height, colours })
     }
 
     /// the picture, cut into other parts

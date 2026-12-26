@@ -153,6 +153,35 @@ impl Track {
         }
     }
 
+    /// what is left of the piece a sample is in and all that follow: how long they are, and which moment they start with
+    fn scenes_from(&self, at: usize) -> impl Iterator<Item = (usize, Option<Scene>)> {
+        let list = self.pieces.iter().zip(self.starts.iter()).skip(self.piece_at(at));
+        list.map(move |(p, &start)| {
+            let gone = at.saturating_sub(start).min(p.len);
+            (p.len - gone, p.scene.map(|s| s.later(gone)))
+        })
+    }
+
+    /// what a video shows at some sample: the moment, for how many samples it goes on from there,
+    /// and where it jumps to then. where the track has nothing of the video, the picture before it stays.
+    pub fn moment(&self, at: usize, film: u32) -> Option<(Scene, usize, Option<Scene>)> {
+        let at = at.min(self.len().checked_sub(1)?);
+        let mine = |s: Option<Scene>| s.filter(|s| s.film == film);
+        let mut all = self.scenes_from(at);
+        let (mut len, now) = all.next()?;
+        let mut then = None;
+        for (n, scene) in all {
+            if !goes_on(mine(now), len, mine(scene)) {
+                then = mine(scene);
+                break;
+            }
+            len += n;
+        }
+        let still = |s: Scene| Scene { step: 0.0, ..s };
+        let before = || self.pieces[..self.piece_at(at)].iter().rev().find_map(|p| Some(still(mine(p.scene)?.later(p.len - 1))));
+        Some((mine(now).or_else(before).or(then.map(still))?, len, then))
+    }
+
     /// which moments of a video a range belongs to: for how many samples, and from where
     pub fn scenes(&self, r: Range<usize>) -> Vec<(usize, Option<Scene>)> {
         let (mut pieces, mut out) = (vec![], Vec::<(usize, Option<Scene>)>::new());

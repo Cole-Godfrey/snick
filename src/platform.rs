@@ -170,7 +170,7 @@ mod mac {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use web::{can_drop, download, dropped, guard, pick};
+pub use web::{address, can_drop, download, dropped, guard, pick};
 
 #[cfg(target_arch = "wasm32")]
 mod web {
@@ -183,6 +183,7 @@ mod web {
     pub struct Buffer {
         data: js_sys::Uint8Array,
         at: u64,
+        file: web_sys::File,
     }
 
     // a tab has only one thread
@@ -225,8 +226,9 @@ mod web {
     fn read(ctx: egui::Context, file: web_sys::File, to: Sender<Input>) {
         wasm_bindgen_futures::spawn_local(async move {
             let data = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await;
-            let data = data.ok().map(|b| Buffer { data: js_sys::Uint8Array::new(&b), at: 0 });
-            let _ = to.send(Input::File(file.name(), data));
+            let name = file.name();
+            let data = data.ok().map(|b| Buffer { data: js_sys::Uint8Array::new(&b), at: 0, file });
+            let _ = to.send(Input::File(name, data));
             ctx.request_repaint();
         });
     }
@@ -270,10 +272,7 @@ mod web {
                 };
                 parts.push(&part);
             }
-            let o = web_sys::BlobPropertyBag::new();
-            o.set_type(mime);
-            let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &o)?;
-            let url = web_sys::Url::create_object_url_with_blob(&blob)?;
+            let url = web_sys::Url::create_object_url_with_blob(&blob(&parts, mime)?)?;
             let a: web_sys::HtmlAnchorElement = document().create_element("a")?.unchecked_into();
             a.set_href(&url);
             a.set_download(name);
@@ -281,6 +280,25 @@ mod web {
             web_sys::Url::revoke_object_url(&url)
         };
         go().map_err(|_| "the browser did not accept the file".into())
+    }
+
+    fn blob(parts: &js_sys::Array, mime: &str) -> Result<web_sys::Blob, JsValue> {
+        let o = web_sys::BlobPropertyBag::new();
+        o.set_type(mime);
+        web_sys::Blob::new_with_u8_array_sequence_and_options(parts, &o)
+    }
+
+    /// a link to a file that works in this tab
+    pub fn address(input: &Input, mime: &str) -> Option<String> {
+        let made;
+        let blob: &web_sys::Blob = match input {
+            Input::File(_, f) => &f.as_ref()?.file,
+            Input::Bytes(_, b) => {
+                made = blob(&js_sys::Array::of1(&js_sys::Uint8Array::from(&b[..])), mime).ok()?;
+                &made
+            }
+        };
+        web_sys::Url::create_object_url_with_blob(blob).ok()
     }
 
     /// asks before the tab is closed while there are unsaved changes

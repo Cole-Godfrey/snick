@@ -127,7 +127,12 @@ impl<T: Send + 'static> Job<T> {
     }
 
     pub fn poll(&self) -> Option<Result<T, Fail>> {
-        self.result.try_recv().ok()
+        use std::sync::mpsc::TryRecvError::{Disconnected, Empty};
+        match self.result.try_recv() {
+            Ok(r) => Some(r),
+            Err(Empty) => None,
+            Err(Disconnected) => Some(Err(Fail::because("something broke while working on this, sorry. your track is still as it was"))),
+        }
     }
 }
 
@@ -153,5 +158,22 @@ pub fn wait<F: Future>(f: F) -> F::Output {
             return v;
         }
         std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_that_breaks_does_not_go_on_forever() {
+        let job = Job::<()>::start(&egui::Context::default(), "", |_| async { panic!("on purpose") });
+        let result = loop {
+            if let Some(r) = job.poll() {
+                break r;
+            }
+            std::thread::yield_now();
+        };
+        assert!(matches!(result, Err(Fail::Because(_))));
     }
 }

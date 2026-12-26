@@ -28,6 +28,9 @@ pub async fn open(tick: &Tick, mut data: Box<dyn MediaSource>, name: &str) -> Re
         hint.with_extension(&end.to_lowercase());
     }
     let mut movie = Movie::read(&mut *data);
+    if let Some(m) = &movie {
+        data = m.only_sound(data);
+    }
     data.seek(SeekFrom::Start(0)).map_err(Fail::because)?;
     let stream = MediaSourceStream::new(data, Default::default());
     let mut format = symphonia::default::get_probe()
