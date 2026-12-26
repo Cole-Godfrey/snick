@@ -42,7 +42,8 @@ impl Format {
         let secs = len as f64 / t.rate as f64;
         let raw = |bits: u32| len as f64 * t.channels as f64 * bits as f64 / 8.0;
         match *self {
-            Format::Mp3 { kbps } | Format::Opus { kbps } => secs * kbps as f64 * 125.0,
+            Format::Mp3 { kbps } => secs * mp3_kbps(kbps, t.channels) as f64 * 125.0,
+            Format::Opus { kbps } => secs * kbps as f64 * 125.0,
             Format::Wav { bits } => raw(bits) + 44.0,
             Format::Flac { bits } => raw(bits) * 0.6,
         }
@@ -160,9 +161,17 @@ async fn flac(tick: &Tick, t: &Track, r: Range<usize>, bits: u32, tags: &Tags) -
     fn fail(e: impl std::fmt::Debug) -> Fail {
         Fail::because(format!("could not write flac: {e:?}"))
     }
+    if t.rate > 96_000 {
+        return Err(Fail::because("flac only goes up to 96 khz here. pick wav instead"));
+    }
     const SIZE: usize = 4096;
     let (ch, n) = (t.channels, r.len());
-    let cfg = flacenc::config::Encoder::default().into_verified().map_err(|_| Fail::because("flac settings"))?;
+    let settings = |small: bool| {
+        let mut c = flacenc::config::Encoder::default();
+        (c.subframe_coding.use_fixed, c.subframe_coding.use_lpc) = (small, small);
+        c.into_verified().map_err(|_| Fail::because("flac settings"))
+    };
+    let (small, plain) = (settings(true)?, settings(false)?);
     let mut stream = Stream::new(t.rate as usize, ch, bits as usize).map_err(fail)?;
     let mut sum = Context::new(bits as usize, ch);
     let mut frames = vec![];
@@ -174,7 +183,11 @@ async fn flac(tick: &Tick, t: &Track, r: Range<usize>, bits: u32, tags: &Tags) -
             let mut buf = FrameBuf::with_size(ch, SIZE).map_err(fail)?;
             buf.fill_interleaved(x).map_err(fail)?;
             sum.fill_interleaved(x).map_err(fail)?;
-            let f = flacenc::encode_fixed_size_frame(&cfg, &buf, k, stream.stream_info()).map_err(fail)?;
+            let mut f = flacenc::encode_fixed_size_frame(&small, &buf, k, stream.stream_info()).map_err(fail)?;
+            // some 24 bit sound would end up many times larger than it was
+            if f.count_bits() > x.len() * bits as usize {
+                f = flacenc::encode_fixed_size_frame(&plain, &buf, k, stream.stream_info()).map_err(fail)?;
+            }
             stream.stream_info_mut().update_frame_info(&f);
             let mut one = ByteSink::new();
             f.write(&mut one).map_err(fail)?;
@@ -226,6 +239,11 @@ impl<'a> Feed<'a> {
     }
 }
 
+/// a single channel cannot fill more than this, and some players stumble over the rest
+fn mp3_kbps(kbps: u32, channels: usize) -> u32 {
+    if channels == 1 { kbps.min(256) } else { kbps }
+}
+
 async fn mp3(tick: &Tick, t: &Track, r: Range<usize>, kbps: u32, tags: &Tags) -> Result<Vec<u8>, Fail> {
     use shine_rs::{Mp3Encoder, Mp3EncoderConfig, StereoMode};
     let rate = match t.rate {
@@ -235,6 +253,7 @@ async fn mp3(tick: &Tick, t: &Track, r: Range<usize>, kbps: u32, tags: &Tags) ->
     };
     let x = Feed::new(t, r, rate);
     let ch = t.channels;
+    let kbps = mp3_kbps(kbps, ch);
     let cfg = Mp3EncoderConfig::new().sample_rate(rate).bitrate(kbps).channels(ch as u8).stereo_mode(if ch == 1 {
         StereoMode::Mono
     } else {

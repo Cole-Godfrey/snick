@@ -75,7 +75,7 @@ fn every_format_survives_a_round_trip() {
 fn unusual_rates_can_be_saved_too() {
     for rate in [8_000, 22_050, 96_000] {
         let t = song(rate, 1);
-        for f in [Format::Mp3 { kbps: 128 }, Format::Opus { kbps: 64 }] {
+        for f in [Format::Mp3 { kbps: 128 }, Format::Mp3 { kbps: 320 }, Format::Opus { kbps: 64 }] {
             let bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), f, &Tags::default())).unwrap();
             let back = open(bytes, "x").unwrap();
             assert_eq!(back.len(), back.rate as usize * 3, "{f:?} at {rate}");
@@ -113,6 +113,41 @@ fn title_and_cover_stay_when_saving() {
         assert_eq!(got.cover, tags.cover.clone().filter(|_| has_cover), "{f:?}");
         assert_eq!(back.len(), (t.seconds() * back.rate as f64).round() as usize, "{f:?}");
     }
+}
+
+/// a quiet tone in kinds of files that are easy to get wrong
+#[test]
+fn odd_files_open_right() {
+    for (name, bytes) in [
+        ("big.mov", &include_bytes!("odd/big.mov")[..]),
+        ("little.mov", include_bytes!("odd/little.mov")),
+        ("opus.mp4", include_bytes!("odd/opus.mp4")),
+        ("four.wav", include_bytes!("odd/four.wav")),
+    ] {
+        let t = open(bytes.to_vec(), name).unwrap();
+        assert!((0.1..0.13).contains(&t.seconds()), "{name}: {} s", t.seconds());
+        let x = t.render(0..t.len());
+        let loud: Vec<f32> = x.iter().map(|c| c.iter().fold(0.0, |m: f32, s| m.max(s.abs()))).collect();
+        let want = if name == "four.wav" { vec![0.0, 0.125] } else { vec![0.125] };
+        assert!(loud.len() == want.len() && loud.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.02), "{name}: {loud:?}");
+    }
+}
+
+/// some sound does not get smaller as 24 bit flac, but it may not grow either
+#[test]
+fn loud_noise_does_not_blow_up_a_flac() {
+    let mut seed = 3u32;
+    let noise = (0..96_000).map(|i| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        // bursts between silence are the worst
+        if i / 1000 % 5 == 0 { seed as f32 / u32::MAX as f32 * 1.8 - 0.9 } else { 0.0 }
+    });
+    let t = Track::from_source(Source::new(96_000, vec![noise.collect()]));
+    let bytes = wait(encode(&Tick::quiet(), &t, 0..t.len(), Format::Flac { bits: 24 }, &Tags::default())).unwrap();
+    assert!(bytes.len() < t.len() * 3 + 3000, "{} bytes for {} samples", bytes.len(), t.len());
+    let back = open(bytes, "x.flac").unwrap();
+    assert_eq!(back.len(), t.len());
+    assert!(closeness(&t, &back) > 120.0);
 }
 
 #[test]
