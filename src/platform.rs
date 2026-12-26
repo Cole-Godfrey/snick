@@ -170,20 +170,21 @@ mod mac {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use web::{address, can_drop, download, dropped, guard, pick};
+pub use web::{address, can_drop, download, dropped, fetch, guard, pick};
 
 #[cfg(target_arch = "wasm32")]
 mod web {
     use super::*;
     use std::io;
     use wasm_bindgen::{JsCast, JsValue, prelude::*};
+    use wasm_bindgen_futures::{JsFuture, spawn_local};
 
     /// a file in the browser's own memory. it is read from there bit by bit, because ours is small.
     #[derive(Clone)]
     pub struct Buffer {
         data: js_sys::Uint8Array,
         at: u64,
-        file: web_sys::File,
+        file: web_sys::Blob,
     }
 
     // a tab has only one thread
@@ -223,12 +224,28 @@ mod web {
         }
     }
 
+    async fn buffer(file: web_sys::Blob) -> Option<Buffer> {
+        let data = JsFuture::from(file.array_buffer()).await.ok()?;
+        Some(Buffer { data: js_sys::Uint8Array::new(&data), at: 0, file })
+    }
+
     fn read(ctx: egui::Context, file: web_sys::File, to: Sender<Input>) {
-        wasm_bindgen_futures::spawn_local(async move {
-            let data = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await;
-            let name = file.name();
-            let data = data.ok().map(|b| Buffer { data: js_sys::Uint8Array::new(&b), at: 0, file });
-            let _ = to.send(Input::File(name, data));
+        spawn_local(async move {
+            let _ = to.send(Input::File(file.name(), buffer(file.into()).await));
+            ctx.request_repaint();
+        });
+    }
+
+    /// gets a file that lies next to the page
+    pub fn fetch(ctx: &egui::Context, path: &'static str, name: &str, to: Sender<Input>) {
+        let (ctx, name) = (ctx.clone(), name.to_string());
+        spawn_local(async move {
+            let get = async {
+                let answer: web_sys::Response = JsFuture::from(web_sys::window()?.fetch_with_str(path)).await.ok()?.unchecked_into();
+                let all = answer.ok().then(|| answer.blob().ok())??;
+                buffer(JsFuture::from(all).await.ok()?.unchecked_into()).await
+            };
+            let _ = to.send(Input::File(name, get.await));
             ctx.request_repaint();
         });
     }

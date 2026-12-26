@@ -260,8 +260,9 @@ pub struct App {
     /// what was selected before that, and where the cursor was
     before: (Option<Range<usize>>, usize),
     spectrum: bool,
-    /// of the waveform on screen
+    /// of the waveform on screen, and where it begins
     width: f32,
+    top: f32,
     pics: (Cache, Cache, Spectrum),
     /// when the first screen came up
     born: Option<f64>,
@@ -317,6 +318,7 @@ impl App {
             before: (None, 0),
             spectrum: false,
             width: 1000.0,
+            top: 0.0,
             pics: Default::default(),
             born: None,
             cuts: (0, 0, None, vec![]),
@@ -845,7 +847,7 @@ impl App {
                 let most = (room.y - 120.0).min((room.x - 24.0) / shape + 14.0);
                 Panel::top("picture")
                     .resizable(true)
-                    .default_size((room.y * 0.48).min(most))
+                    .default_size((room.y * 0.54).min(most))
                     .size_range(60f32.min(most)..=most)
                     .frame(bar(t.bg))
                     .show_separator_line(false)
@@ -1324,7 +1326,7 @@ impl App {
         let ruler = Rect::from_min_max(full.min, pos2(full.right(), full.top() + 24.0));
         let r = Rect::from_min_max(pos2(full.left(), ruler.bottom()), full.max);
         let width = r.width();
-        self.width = width;
+        (self.width, self.top) = (width, full.top());
         let Some(d) = &mut self.doc else { return };
         let len = d.track.len();
         let mut v = d.view.unwrap_or_else(|| View::fit(0..len, width));
@@ -1556,7 +1558,7 @@ impl App {
         let p = ui.painter();
         let title = if platform::can_drop() { "drop a sound here" } else { "open a sound" };
         p.text(pos2(c.x, c.y + 50.0), Align2::CENTER_CENTER, title, egui::FontId::new(26.0, theme::bold()), t.text);
-        p.text(pos2(c.x, c.y + 80.0), Align2::CENTER_CENTER, "or a video, to work on its sound", font(14.0), t.soft);
+        p.text(pos2(c.x, c.y + 80.0), Align2::CENTER_CENTER, "or a video. cut its sound and the picture follows", font(14.0), t.soft);
         let busy = self.busy();
         let row = Rect::from_center_size(pos2(c.x, c.y + 126.0), vec2(300.0, 36.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
@@ -1571,13 +1573,21 @@ impl App {
                 }
             });
         });
-        let row = Rect::from_center_size(pos2(c.x, c.y + 174.0), vec2(320.0, 24.0));
-        let link = ui.interact(row, ui.scope_id().with("sample"), Sense::click());
-        link.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, "try it with neil armstrong"));
-        let color = if link.hovered() { t.text } else { t.accent };
-        ui.painter().text(row.center(), Align2::CENTER_CENTER, "nothing at hand? try neil armstrong, 1969", font(13.5), color);
-        if link.on_hover_cursor(CursorIcon::PointingHand).clicked() && !busy {
+        let link = |down: f32, text: &str, name: &str| {
+            let row = Rect::from_center_size(pos2(c.x, c.y + down), vec2(320.0, 24.0));
+            let link = ui.interact(row, ui.scope_id().with(name), Sense::click());
+            link.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, name));
+            let color = if link.hovered() { t.text } else { t.accent };
+            ui.painter().text(row.center(), Align2::CENTER_CENTER, text, font(13.5), color);
+            link.on_hover_cursor(CursorIcon::PointingHand).clicked() && !busy
+        };
+        if link(174.0, "nothing at hand? try neil armstrong, 1969", "try it with neil armstrong") {
             self.load_sample(&ctx);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if link(198.0, "or a video from the moon, 1971", "try it with a video") {
+            self.say("getting the video", false);
+            platform::fetch(&ctx, "hammer.mp4", "hammer and feather.mp4", self.picks.0.clone());
         }
         if cfg!(target_arch = "wasm32") {
             let row = Rect::from_center_size(pos2(c.x, r.bottom() - 26.0), vec2(r.width(), 20.0));
@@ -1659,7 +1669,7 @@ impl App {
     fn over(&mut self, ctx: &egui::Context) {
         let t = self.theme;
         let screen = ctx.content_rect();
-        let high = screen.top() + if self.doc.is_some() && !low(ctx) { 144.0 } else { 66.0 };
+        let high = if self.doc.is_some() && self.rec.is_none() && !low(ctx) { self.top + 36.0 } else { screen.top() + 66.0 };
         let card = |ui: &Ui| {
             Frame::new()
                 .fill(t.panel)

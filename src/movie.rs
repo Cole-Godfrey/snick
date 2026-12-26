@@ -567,7 +567,7 @@ impl Movie {
         for a in atoms(&self.moov) {
             if a.name != *b"trak" {
                 if a.name == *b"mvhd" && cut.is_some() {
-                    out.extend(with_length(a, 16, 24, seconds * scale));
+                    out.extend(with_length(a, 16, seconds * scale));
                 } else {
                     out.extend_from_slice(a.whole);
                 }
@@ -576,12 +576,9 @@ impl Movie {
             let same = |t: &Trak| std::ptr::eq(t.atom.whole, a.whole);
             if let Some((c, _)) = cut.zip(traks.iter().find(|t| same(t))) {
                 out.extend(changed(a, &mut |a| match &a.name {
-                    b"tkhd" => {
-                        let elst = be(&[0, 1, (seconds * scale).round() as u32, c.start as u32, 1 << 16]);
-                        Some([with_length(a, 20, 28, seconds * scale), atom(b"edts", &[&atom(b"elst", &[&elst])])].concat())
-                    }
+                    b"tkhd" => Some([with_length(a, 20, seconds * scale), edts(seconds * scale, c.start as u32)].concat()),
                     b"edts" | b"tref" => Some(vec![]),
-                    b"mdhd" => with_scale(with_length(a, 16, 24, c.end as f64), c.scale),
+                    b"mdhd" => with_scale(with_length(a, 16, c.end as f64), c.scale),
                     b"stbl" => c.stbl(a.body, &places[0], long),
                     _ => None,
                 }));
@@ -592,11 +589,11 @@ impl Movie {
                 }));
             } else if self.traks().any(|t| same(&t) && t.id == self.sound) {
                 out.extend(changed(a, &mut |a| match &a.name {
-                    b"tkhd" => Some([with_length(a, 20, 28, seconds * scale), sound.edts(scale)].concat()),
+                    b"tkhd" => Some([with_length(a, 20, seconds * scale), sound.edts(scale)].concat()),
                     b"edts" => Some(vec![]),
                     // the others point at sound that is gone
                     b"tref" if cut.is_some() || find(a.body, &[b"chap"]).is_none() => Some(vec![]),
-                    b"mdhd" => with_scale(with_length(a, 16, 24, (sound.sizes.len() * Aac::FRAME) as f64), sound.rate),
+                    b"mdhd" => with_scale(with_length(a, 16, (sound.sizes.len() * Aac::FRAME) as f64), sound.rate),
                     b"stbl" => Some(sound.stbl(&places[traks.len()], long, mov)),
                     _ => None,
                 }));
@@ -618,17 +615,36 @@ fn changed(a: Atom, new: &mut dyn FnMut(Atom) -> Option<Vec<u8>>) -> Vec<u8> {
     atom(&a.name, &[&inside])
 }
 
-/// a copy with another length written into it. where that is depends on the version.
-fn with_length(a: Atom, short: usize, long: usize, len: f64) -> Vec<u8> {
+/// a copy with another length written into it, which sits at `at`.
+/// in newer versions that is 8 bytes later, because the two dates in front of it are longer.
+fn with_length(a: Atom, at: usize, len: f64) -> Vec<u8> {
+    let len = len.round();
     let mut b = a.body.to_vec();
-    if b.first() == Some(&1) {
-        if let Some(to) = b.get_mut(long..long + 8) {
-            to.copy_from_slice(&(len.round() as u64).to_be_bytes());
+    let new = b.first() == Some(&1);
+    if !new && len <= u32::MAX as f64 {
+        if let Some(to) = b.get_mut(at..at + 4) {
+            to.copy_from_slice(&(len as u32).to_be_bytes());
         }
-    } else if let Some(to) = b.get_mut(short..short + 4) {
-        to.copy_from_slice(&(len.round() as u32).to_be_bytes());
+    } else if new {
+        if let Some(to) = b.get_mut(at + 8..at + 16) {
+            to.copy_from_slice(&(len as u64).to_be_bytes());
+        }
+    } else if b.len() >= at + 4 {
+        // too long for the old version
+        let flags = u32_at(&b, 0).unwrap_or(0) | 1 << 24;
+        b = [&be(&[flags, 0]), &b[4..8], &[0; 4], &b[8..at], &(len as u64).to_be_bytes(), &b[at + 4..]].concat();
     }
     atom(&a.name, &[&b])
+}
+
+/// says that a track is played from `start` on, `len` steps of the movie long
+fn edts(len: f64, start: u32) -> Vec<u8> {
+    let len = len.round();
+    let list = match len <= u32::MAX as f64 {
+        true => be(&[0, 1, len as u32, start, 1 << 16]),
+        false => [&be(&[1 << 24, 1])[..], &(len as u64).to_be_bytes(), &be(&[0, start, 1 << 16])].concat(),
+    };
+    atom(b"edts", &[&atom(b"elst", &[&list])])
 }
 
 /// the same for the steps per second of a whole atom
@@ -715,8 +731,7 @@ impl Aac {
 
     /// skips what the encoder put in front, and what it needed to fill the last frame
     fn edts(&self, scale: f64) -> Vec<u8> {
-        let len = self.len as f64 * scale / self.rate as f64;
-        atom(b"edts", &[&atom(b"elst", &[&be(&[0, 1, len.round() as u32, self.skip as u32, 1 << 16])])])
+        edts(self.len as f64 * scale / self.rate as f64, self.skip as u32)
     }
 
     fn stbl(&self, places: &[u64], long: bool, mov: bool) -> Vec<u8> {
@@ -831,6 +846,36 @@ mod tests {
             let mdat = atoms(&new).find(|a| a.name == *b"mdat").unwrap();
             assert_eq!(mdat.body.len(), used);
             assert_eq!(atoms(&new).map(|a| a.whole.len()).sum::<usize>(), new.len());
+        }
+    }
+
+    /// ffmpeg counts in very small steps, and then a quarter of an hour is more of them than fit into 32 bits
+    #[test]
+    fn long_videos_keep_their_length() {
+        let mut old = include_bytes!("../tests/odd/film.mp4").to_vec();
+        let mvhd = old.windows(4).position(|w| w == b"mvhd").unwrap();
+        old[mvhd + 16..mvhd + 20].copy_from_slice(&2_000_000_000u32.to_be_bytes());
+        let mut m = read(&old);
+        let id = m.traks().find(|t| t.kind == *b"soun").unwrap().id;
+        m.sound = id;
+        let t = Track::from_source(Source::new(48_000, vec![vec![0.1; 48_000 * 3]; 2]));
+        let sound = wait(aac(&Tick::quiet(), &t, 0..t.len(), 128)).unwrap();
+        for cut in [None, m.cut(&[(1.0, Some((0.5, 1.0))), (2.0, Some((0.5, 0.5)))])] {
+            let Bit::New(head) = m.with_sound(&sound, cut.as_ref()).unwrap().swap_remove(0) else { panic!() };
+            let mut new = read(&head);
+            for t in new.traks().filter(|t| cut.is_some() || t.kind == *b"soun") {
+                let tkhd = find(t.atom.body, &[b"tkhd"]).unwrap();
+                assert_eq!((tkhd[0], u64_at(tkhd, 28)), (1, Some(6_000_000_000)));
+                assert_eq!(new.list(&t).iter().map(|l| l.1).collect::<Vec<_>>(), [3.0]);
+            }
+            new.sound = m.sound;
+            assert_eq!(new.played()[0].0, Some(sound.skip as f64 / 48_000.0));
+            let mvhd = find(&new.moov, &[b"mvhd"]).unwrap();
+            assert!(cut.is_none() || (new.scale(), u64_at(mvhd, 24)) == (Some(2e9), Some(6_000_000_000)));
+            // the size of the picture sits behind the part that got longer
+            assert_eq!(find(new.pictures().unwrap().0.atom.body, &[b"tkhd"]).unwrap().last_chunk::<8>(), {
+                find(m.pictures().unwrap().0.atom.body, &[b"tkhd"]).unwrap().last_chunk::<8>()
+            });
         }
     }
 
