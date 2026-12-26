@@ -307,8 +307,9 @@ mod web {
 
     /// puts the new file together and hands it over
     pub async fn download(tick: &Tick, name: &str, mime: &str, from: Option<&Input>, bits: Vec<Bit>) -> Result<(), Fail> {
-        let refused = |_: JsValue| Fail::because("the browser did not accept the file");
         let old = if let Some(Input::File(_, f)) = from { f.blob() } else { None };
+        let gone = |_: JsValue| Fail::because("i could not read the old video again. was it moved or changed?");
+        let refused = |_: JsValue| Fail::because("the browser did not accept the file");
         let all = js_sys::Array::new();
         let (total, mut done) = (bits.iter().map(Bit::size).sum::<u64>().max(1) as f32, 0);
         let mut bits = bits.into_iter().peekable();
@@ -325,7 +326,7 @@ mod web {
                 done += b.size();
                 block.push(b);
             }
-            all.push(&together(old, span, &block, mime).await.map_err(refused)?);
+            all.push(&together(old, span, &block, mime).await.map_err(gone)?);
             tick.at(done as f32 / total).await?;
         }
         let go = || {
