@@ -70,6 +70,16 @@ jobs:
           target/release/snick assets/hammer.mp4 -o pictures/words.srt --english | cat
           cat pictures/words.srt
           for w in feather hammer Galileo gravity falcon; do grep -iq $w pictures/words.srt; done
+      - name: faster or slower than the last release
+        if: always()
+        run: |
+          curl -sSfL https://github.com/Cole-Godfrey/snick/releases/latest/download/snick-linux-x86_64.tar.gz | tar xz -C /tmp
+          grep -m1 "model name" /proc/cpuinfo
+          for i in 1 2 3; do
+            for s in /tmp/snick/snick target/release/snick; do
+              env time -f "$s %U s of work, %e s" $s assets/hammer.mp4 -o /tmp/words.srt --english --force > /dev/null
+            done
+          done
       - if: always()
         uses: actions/upload-artifact@v7
         with:

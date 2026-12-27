@@ -2,7 +2,7 @@
 
 a small audio editor for mac, linux, windows and the browser. you can [try it in a tab](https://cole-godfrey.github.io/snick/) first, nothing gets uploaded.
 
-it can write down what's said, and when you delete words from that text they're gone from the sound. one click cuts out every um. videos work too. their picture is cut along with the sound and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before.
+it can write down what's said, and when you delete words from that text they're gone from the sound. one click cuts out the ums. videos work too. their picture is cut along with the sound and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before.
 
 ![an astronaut on the moon explains what he's about to drop. what he says gets written down, the ums and a sentence are deleted from the text and gone from the video, then the long pauses go too](.github/demo.webp)
 
@@ -21,7 +21,7 @@ it's for when audacity is too much and the websites are full of ads. open a file
 ## what it does
 
 - **cut, copy, paste.** edits take no time, even in an hour of sound, and can all be undone. joints get blended, so they don't click
-- **words** writes down what's said. you can cut by deleting words, cut out all the ums at once, click a word to go there, and save it all as subtitles or plain text. [how that works](#writing-down-whats-said)
+- **words** writes down what's said. you can cut by deleting words, cut out the ums with one click, click a word to go there, and save it all as subtitles or plain text. [how that works](#writing-down-whats-said)
 - **clean voice** takes hiss, hum and traffic out of speech
 - **shorten pauses** marks what it's going to take out while you move the slider
 - **loudness** for podcasts (-16 lufs), music (-14) or tv (-23)

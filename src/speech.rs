@@ -128,6 +128,28 @@ fn add(x: &mut [f32], y: &[f32]) {
     x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
 }
 
+/// builds a function twice, the second time for intel and amd processors that do eight numbers at once
+macro_rules! quick {
+    ($(#[$doc:meta])* fn $name:ident($($x:ident: $t:ty),*) $(-> $r:ty)? $body:block) => {
+        $(#[$doc])*
+        fn $name($($x: $t),*) $(-> $r)? {
+            #[inline(always)]
+            fn plain($($x: $t),*) $(-> $r)? $body
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                #[target_feature(enable = "avx2")]
+                fn eight($($x: $t),*) $(-> $r)? {
+                    plain($($x),*)
+                }
+                // SAFETY: the processor can do it
+                return unsafe { eight($($x),*) };
+            }
+            plain($($x),*)
+        }
+    };
+}
+
+quick! {
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     // the compiler does all of these at once
     let mut sums = [0.0f32; 32];
@@ -140,7 +162,9 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     }
     sums.iter().sum::<f32>() + last
 }
+}
 
+quick! {
 /// the same with packed weights. `sums` are the sums of every group of `x`.
 fn packed_dot(x: &[f32], sums: &[f32], q: &[u8], scales: &[[f32; 2]]) -> f32 {
     let (mut all, mut rest) = ([0.0f32; 8], 0.0);
@@ -159,8 +183,10 @@ fn packed_dot(x: &[f32], sums: &[f32], q: &[u8], scales: &[[f32; 2]]) -> f32 {
     }
     all.iter().sum::<f32>() + rest
 }
+}
 
 /// e to the x, close enough, and without anything that keeps the compiler from doing many at once
+#[inline(always)]
 fn exp(x: f32) -> f32 {
     let x = (x * std::f32::consts::LOG2_E + 127.0).clamp(0.0, 254.0);
     let whole = x as i32;
@@ -169,6 +195,7 @@ fn exp(x: f32) -> f32 {
     f32::from_bits((whole as u32) << 23) * part
 }
 
+quick! {
 /// lets big numbers through and keeps small ones back
 fn gelu(x: &mut [f32]) {
     for x in x {
@@ -178,7 +205,9 @@ fn gelu(x: &mut [f32]) {
         *x = x.max(0.0) - x.abs() * 0.5 * tail * exp(-z * z);
     }
 }
+}
 
+quick! {
 /// turns scores into how likely each one is
 fn chances(x: &mut [f32]) {
     let top = x.iter().fold(f32::MIN, |a, &b| if b > a { b } else { a });
@@ -187,6 +216,7 @@ fn chances(x: &mut [f32]) {
     x.chunks(16).for_each(|c| add(&mut sums, c));
     let by = 1.0 / sums.iter().sum::<f32>();
     x.iter_mut().for_each(|x| *x *= by);
+}
 }
 
 fn best(x: impl Iterator<Item = f32>) -> usize {
