@@ -1,8 +1,8 @@
-it can write down what's said now, and when you delete words from that text they're gone from the sound. one click cuts out all the ums it found. if it's a video, the picture is cut along. the text can also be saved, as subtitles (srt or vtt) or plain.
+writing down what's said is faster now on computers with an intel or amd processor. on github's machines it's about 30 percent less work for the same text.
 
-this is done by [whisper](https://github.com/openai/whisper), a speech model by openai. it runs on your computer, in the browser too. the first time, snick gets the model from hugging face (60 mb, or 190 mb for the more exact one). after that, an hour of talking takes about a minute on my mac.
+the two samples come with their words, so you can try right away what it's like to cut by deleting words, without getting a speech model first. the video from the moon is in the desktop version now too.
 
-it works from a terminal as well, for example `snick talk.mp4 -o short.mp4 --ums --english` or `snick talk.mp4 -o talk.srt --english`.
+writing down itself came with [0.3.0](https://github.com/Cole-Godfrey/snick/releases/tag/v0.3.0).
 
 | | |
 | --- | --- |
