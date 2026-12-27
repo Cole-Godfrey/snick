@@ -1732,9 +1732,14 @@ impl App {
         let (t, ctx) = (self.theme, ui.ctx().clone());
         let r = ui.available_rect_before_wrap();
         let tall = (r.height() * 0.42).clamp(60.0, 190.0);
-        let c = r.center() + vec2(0.0, (tall - 190.0) * 0.5);
+        let mut c = r.center() + vec2(0.0, (tall - 190.0) * 0.5);
+        // a phone held sideways has just enough room for what is below the picture
+        c.y = c.y.min(r.bottom() - 248.0);
+        let tall = tall.min(c.y - r.top() - 9.0);
         let wide = r.width().min(720.0) - 40.0;
-        self.poster(ui, Rect::from_center_size(pos2(c.x, c.y + 3.0 - tall / 2.0), vec2(wide, tall)));
+        if tall > 24.0 {
+            self.poster(ui, Rect::from_center_size(pos2(c.x, c.y + 3.0 - tall / 2.0), vec2(wide, tall)));
+        }
         let p = ui.painter();
         let title = if platform::can_drop() { "drop a sound here" } else { "open a sound" };
         p.text(pos2(c.x, c.y + 50.0), Align2::CENTER_CENTER, title, egui::FontId::new(26.0, theme::bold()), t.text);
