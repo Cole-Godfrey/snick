@@ -342,8 +342,10 @@ mod web {
         Input::File(file.name(), File::Here(file.into()))
     }
 
+    /// on a phone there is nothing to drop
     pub fn can_drop() -> bool {
-        true
+        let finger = web_sys::window().unwrap().match_media("(pointer: coarse)").ok().flatten();
+        finger.is_none_or(|m| !m.matches())
     }
 
     pub fn dropped(ctx: &egui::Context, file: egui::DroppedFileHandle, to: Sender<Input>) {

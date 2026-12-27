@@ -1198,7 +1198,10 @@ impl App {
                 ui.add_space(14.0);
                 let text = match &sel {
                     Some(s) => format!("{} selected", span(s.len() as f64 / rate)),
-                    None => "drag to select. double click takes a whole phrase.".into(),
+                    None => {
+                        let click = if ui.input(|i| i.has_touch_screen()) { "tap" } else { "click" };
+                        format!("drag to select. double {click} takes a whole phrase.")
+                    }
                 };
                 ui.label(RichText::new(text).size(12.5).color(if sel.is_some() { t.soft } else { t.faint }));
             }
