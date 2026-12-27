@@ -54,11 +54,23 @@
     <canvas id="snick"></canvas>
     <div id="loading">loading</div>
     <script>
+      const loading = document.getElementById("loading");
       // the smallest program with simd in it, which older browsers do not know
       const simd = [0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11];
-      if (!WebAssembly.validate(new Uint8Array(simd)))
-        document.getElementById("loading").textContent =
+      if (!WebAssembly.validate(new Uint8Array(simd))) {
+        loading.textContent =
           "this browser is too old for snick. it needs chrome 96, firefox 89, safari 16.4 or something newer. the desktop version does not need one.";
+      } else {
+        // while a new version goes online, files can be missing for a moment
+        const again = () => {
+          const tries = +new URLSearchParams(location.search).get("try") || 0;
+          if (tries > 4) loading.textContent = "snick didn't load. please try again later.";
+          else setTimeout(() => location.replace(`?try=${tries + 1}`), 3000);
+        };
+        addEventListener("TrunkApplicationStartupFailed", again);
+        addEventListener("error", (e) => e.target.localName === "script" && again(), true);
+        addEventListener("TrunkApplicationStarted", () => history.replaceState(null, "", location.pathname));
+      }
       // undo belongs to the app. safari would bring back a closed tab.
       addEventListener("keydown", (e) => {
         if ((e.metaKey || e.ctrlKey) && "zya".includes(e.key.toLowerCase())) e.preventDefault();

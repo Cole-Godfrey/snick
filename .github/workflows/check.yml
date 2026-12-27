@@ -44,6 +44,14 @@ jobs:
           tool: trunk
       - run: trunk build --release --locked --public-url ./
       - run: python3 package/licenses.py wasm32-unknown-unknown > dist/licenses.txt
+      # whoever has the page open still needs the files of the version before
+      - if: github.event_name == 'push'
+        run: |
+          page=https://cole-godfrey.github.io/snick
+          for file in $(curl -s $page/ | grep -oE 'snick-[0-9a-f]+(_bg\.wasm|\.js)' | sort -u); do
+            [ -e dist/$file ] || curl -sfo dist/$file $page/$file || true
+          done
+          ls -l dist
       - if: github.event_name == 'push'
         uses: actions/upload-pages-artifact@v5
         with:
