@@ -61,6 +61,8 @@ const BEFORE: &str = " Uh, yeah, so, um, I- I was, uh, I was thinking, um, like,
                       Hmm, um, okay. Uh, right. Yeah, yeah.";
 /// but when words are missing for more steps than this, it goes without
 const MISLED: usize = 300;
+/// with a lower score than this the writer made it up
+const UNSURE: f32 = -2.8;
 
 /// everything that can be written: words, pieces of words, and signs that are no text
 struct Pieces {
@@ -436,10 +438,13 @@ impl Model {
         if steps == 0 || steps > STEPS {
             return Ok(vec![]);
         }
-        let mut heard = self.hear(tick, sound).await?;
+        let heard = self.hear(tick, sound).await?;
+        let ends = self.ends.run(&heard[..steps * self.wide]);
+        // music and engines end here
+        if ends.as_chunks::<3>().0.iter().filter(|e| e[2] > 0.0).count() < 5 {
+            return Ok(vec![]);
+        }
         let mut memory = self.remember(tick, &heard).await?;
-        heard.truncate(steps * self.wide);
-        let ends = self.ends.run(&heard);
         let s = &self.pieces;
         if s.languages > 0 && language.is_none() {
             let score = self.words.run(&self.follow(&mut memory, &[s.start], &mut |_, _, _| ()));
@@ -513,7 +518,8 @@ impl Model {
             chances(&mut first);
             let mut last = thought[thought.len() - self.wide..].to_vec();
             let (mut text, mut sum) = (vec![], 0.0);
-            while text.len() < MOST {
+            // nobody says more than ten pieces a second
+            while text.len() < MOST.min(20 + steps / 5) && !goes_in_circles(&text) {
                 let mut next = self.words.run(&last);
                 s.never.iter().for_each(|&i| next[i] = f32::MIN);
                 if text.is_empty() {
@@ -553,20 +559,29 @@ impl Model {
                 }
             }
         }
-        let Some((_, text, looks)) = good else { return Ok(vec![]) };
+        let Some((score, text, looks)) = good else { return Ok(vec![]) };
+        // it finds words in every sound, but where no word begins it isn't sure of them
+        let begins = ends.iter().step_by(3).copied().fold(f32::MIN, f32::max);
+        if begins + 2.0 * score < UNSURE {
+            return Ok(vec![]);
+        }
         let words = s.words(&text, language);
         let times = when(&words, &pointed(&looks, steps), ends);
-        Ok(words.into_iter().zip(times).map(|((text, _), (from, to))| Word { text, from, to }).collect())
+        let mut out: Vec<Word> = words.into_iter().zip(times).map(|((text, _), (from, to))| Word { text, from, to }).collect();
+        out.retain(|w| somebody_talks(w, ends));
+        Ok(out)
     }
 }
 
-/// whether it says the same over and over
+/// whether it says the same over and over, all the time or now
 fn goes_in_circles(x: &[usize]) -> bool {
-    let mut seen: Vec<&[usize]> = x.windows(3).collect();
-    let all = seen.len();
-    seen.sort();
-    seen.dedup();
-    all > 20 && seen.len() * 2 < all
+    [x, &x[x.len().saturating_sub(40)..]].into_iter().any(|x| {
+        let mut seen: Vec<&[usize]> = x.windows(3).collect();
+        let all = seen.len();
+        seen.sort();
+        seen.dedup();
+        all > 20 && seen.len() * 2 < all
+    })
 }
 
 /// how much the writer looked at each step while writing each piece, compared with how much it did for the other pieces
@@ -676,6 +691,13 @@ fn when(words: &[(String, usize)], look: &[f32], ends: &[f32]) -> Vec<(f64, f64)
         }
     }
     out
+}
+
+/// whether anybody talks while this is said. if not, the writer made it up.
+fn somebody_talks(w: &Word, ends: &[f32]) -> bool {
+    let ends = ends.as_chunks::<3>().0;
+    let to = ((w.to / STEP).ceil() as usize).min(ends.len());
+    ends[((w.from / STEP) as usize).min(to)..to].iter().any(|e| e[2] > 0.0)
 }
 
 /// where somebody talks for longer than the words there can take
@@ -1160,6 +1182,7 @@ mod tests {
     #[test]
     fn repeating_is_noticed() {
         assert!(goes_in_circles(&[1, 2, 3, 4].repeat(8)));
+        assert!(goes_in_circles(&(0..100).chain([1, 2, 3].repeat(14)).collect::<Vec<_>>()));
         assert!(!goes_in_circles(&(0..40).collect::<Vec<_>>()));
         assert!(!goes_in_circles(&[1, 1, 1]));
     }

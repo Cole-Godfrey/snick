@@ -66,9 +66,9 @@ this is done by [whisper](https://github.com/openai/whisper), a speech model by 
 
 an hour of talking takes about a minute on my mac, or three in the browser. in a [nasa podcast](https://www.nasa.gov/podcasts/houston-we-have-a-podcast/chapea-2-back-on-earth/) with five people, 95 of 100 words from the quick model were the same as in nasa's own transcript, and 97 from the more exact one.
 
-whisper likes to leave out ums. for english, snick makes it believe that the text before was full of them, and then it writes most of them down too. in that podcast it found 267, and cutting them out made it 1 minute and 45 seconds shorter.
+whisper likes to leave out ums. for english, snick makes it believe that the text before was full of them, and then it writes most of them down too. in that podcast it found 267, and cutting them out made it 1 minute and 43 seconds shorter.
 
-whisper only knows roughly when a word was said, which isn't enough to cut there. so snick has a small part of its own that finds where words begin and end. in a test with 559 recordings it didn't learn from it was off by 17 thousandths of a second on average.
+whisper only knows roughly when a word was said, which isn't enough to cut there. so snick has a small part of its own that finds where words begin and end. in a test with 559 recordings it didn't learn from it was off by 17 thousandths of a second on average. it also notices when nobody talks, because whisper would write "thanks for watching" under music.
 
 ## cutting videos
 
