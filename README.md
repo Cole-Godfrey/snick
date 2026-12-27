@@ -1,8 +1,8 @@
 # snick
 
-a small audio editor for mac, linux, windows and the browser. you can [try it in a tab](https://cole-godfrey.github.io/snick/) first, with a video from the moon or your own. nothing gets uploaded.
+a small audio and video editor for mac, linux, windows and the browser. you can [try it in a tab](https://cole-godfrey.github.io/snick/) first, with a video from the moon or your own. nothing gets uploaded.
 
-it can write down what's said, and when you delete words from that text they're gone from the sound. one click cuts out the ums. videos work too. their picture is cut along with the sound and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before.
+it can write down what's said, and when you delete words from that text they're gone from the sound, like in descript. one click cuts out filler words like um and uh. if it's a video, its picture is cut along with the sound and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before.
 
 ![an astronaut on the moon explains what he's about to drop. what he says gets written down, the ums and a sentence are deleted from the text and gone from the video, then the long pauses go too](.github/demo.webp)
 
