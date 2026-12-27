@@ -121,6 +121,16 @@ async fn sound(tick: &Tick, t: &Track, r: Range<usize>) -> Result<Vec<f32>, Fail
     Ok((0..part.len()).map(|i| all.iter().map(|c| c[i]).sum::<f32>() / all.len() as f32).collect())
 }
 
+/// words that were written down before: when each of them begins and ends, in seconds, and the word itself
+pub fn known(t: &Track, text: &str) -> Vec<Part> {
+    let word = |l: &str| {
+        let mut l = l.splitn(3, ' ');
+        let (from, to) = (l.next()?.parse().ok()?, l.next()?.parse().ok()?);
+        Some(speech::Word { from, to, text: format!(" {}", l.next()?) })
+    };
+    belong(t, 0..t.len(), text.lines().filter_map(word).collect(), true)
+}
+
 /// says which files the words of a stretch of the track come from, and where they are in there
 fn belong(t: &Track, r: Range<usize>, words: Vec<speech::Word>, english: bool) -> Vec<Part> {
     let mut out = vec![];

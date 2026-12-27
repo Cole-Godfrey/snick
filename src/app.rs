@@ -9,7 +9,7 @@ use crate::{
     encode::{self, Format},
     icons,
     job::{Fail, Job, Tick},
-    listen::{Choice, Listener, News},
+    listen::{self, Choice, Listener, News},
     movie::{Bit, Film},
     platform::{self, Input},
     player::Player,
@@ -172,6 +172,8 @@ struct New {
     film: Option<Arc<Film>>,
     /// something to know about it
     note: &'static str,
+    /// what is said in it, for the samples
+    known: &'static str,
     recorded: bool,
 }
 
@@ -258,6 +260,8 @@ pub struct App {
     pub screen: Option<Screen>,
     picture_width: f32,
     pub text: Text,
+    /// they came up by themselves with a sample, so they go with it too
+    lent: bool,
     /// writes the words down
     listener: Option<Listener>,
     job: Option<Job<Msg>>,
@@ -310,6 +314,7 @@ impl App {
             screen: None,
             picture_width: 640.0,
             text: Text::default(),
+            lent: false,
             listener: None,
             job: None,
             saving: false,
@@ -373,7 +378,12 @@ impl App {
         self.theme.apply(ctx);
     }
 
-    pub fn load(&mut self, ctx: &egui::Context, mut input: Input) {
+    pub fn load(&mut self, ctx: &egui::Context, input: Input) {
+        self.load_known(ctx, input, "");
+    }
+
+    /// the samples come with their words, so everybody can try to cut with those right away
+    fn load_known(&mut self, ctx: &egui::Context, mut input: Input, known: &'static str) {
         let name = input.name();
         self.start(ctx, format!("opening {name}"), move |tick| async move {
             let (data, movie, tick) = input.open(tick).await?;
@@ -385,12 +395,12 @@ impl App {
                 Some(f) if f.no_sound(&track) => "this video has no sound, but you can cut it",
                 _ => "",
             };
-            Ok(Msg::Opened(New { name, track, film, note, recorded: false }))
+            Ok(Msg::Opened(New { name, track, film, note, known, recorded: false }))
         });
     }
 
     pub fn load_sample(&mut self, ctx: &egui::Context) {
-        self.load(ctx, Input::Bytes("one small step.opus".into(), SAMPLE.into()));
+        self.load_known(ctx, Input::Bytes("one small step.opus".into(), SAMPLE.into()), include_str!("../assets/moon.txt"));
     }
 
     pub fn busy(&self) -> bool {
@@ -526,9 +536,11 @@ impl App {
         }
     }
 
-    fn show_new(&mut self, ctx: &egui::Context, New { name, track, film, note, recorded }: New) {
+    fn show_new(&mut self, ctx: &egui::Context, New { name, track, film, note, known, recorded }: New) {
         self.stop();
         self.listener = None;
+        self.text.open = !known.is_empty() || self.text.open && !self.lent;
+        self.lent = !known.is_empty();
         if !note.is_empty() {
             self.say(note, false);
         }
@@ -551,6 +563,7 @@ impl App {
         } else {
             let mut d = Doc::new(name, track);
             d.film = film;
+            listen::known(&d.track, known).into_iter().for_each(|p| d.script.add(p));
             self.doc = Some(d);
         }
     }
@@ -782,7 +795,14 @@ impl App {
     pub fn recorded(&mut self, ctx: &egui::Context, s: Source) {
         self.arrive(
             ctx,
-            New { name: "recording".into(), track: Track::from_source(s).marked(track::film()), film: None, note: "", recorded: true },
+            New {
+                name: "recording".into(),
+                track: Track::from_source(s).marked(track::film()),
+                film: None,
+                note: "",
+                known: "",
+                recorded: true,
+            },
         );
     }
 
@@ -1769,9 +1789,13 @@ impl App {
         if link(174.0, "nothing at hand? try neil armstrong, 1969", "try it with neil armstrong") {
             self.load_sample(&ctx);
         }
-        #[cfg(target_arch = "wasm32")]
         if link(198.0, "or a video from the moon, 1971", "try it with a video") {
-            self.load(&ctx, Input::File("hammer and feather.mp4".into(), platform::File::There("hammer.mp4")));
+            let name = "hammer and feather.mp4".into();
+            #[cfg(target_arch = "wasm32")]
+            let file = Input::File(name, platform::File::There("hammer.mp4"));
+            #[cfg(not(target_arch = "wasm32"))]
+            let file = Input::Bytes(name, include_bytes!("../assets/hammer.mp4")[..].into());
+            self.load_known(&ctx, file, include_str!("../assets/hammer.txt"));
         }
         if cfg!(target_arch = "wasm32") {
             let row = Rect::from_center_size(pos2(c.x, r.bottom() - 26.0), vec2(r.width(), 20.0));

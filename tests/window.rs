@@ -42,6 +42,8 @@ impl Test {
         let mut t = Self::new();
         t.click("try it with neil armstrong");
         assert!((t.seconds() - 12.98).abs() < 0.01);
+        // its words take half of the window
+        t.key(Modifiers::NONE, Key::W);
         t
     }
 
@@ -596,6 +598,34 @@ fn words_can_be_cut_like_text() {
     t.0.run_steps(2);
     t.key(Modifiers::NONE, Key::Delete);
     assert!(t.sees("one two three. seven eight"));
+}
+
+#[test]
+fn samples_know_their_words() {
+    let mut t = Test::open();
+    t.key(Modifiers::NONE, Key::W);
+    assert!(t.sees("one small step for man. One giant leap") && !t.sees("write it down"));
+    // the text has the words where they are heard
+    let text = t.0.query_all_by_label_contains("step off the LM").next().unwrap().rect();
+    let at = |t: &Test, i: usize| text.min + t.app().text.place(i).center().to_vec2();
+    let (one, mankind) = (at(&t, 13), at(&t, 17));
+    t.drag(one, mankind);
+    // with the pause after them
+    assert!((t.selected() - 3.52).abs() < 0.01, "{}", t.selected());
+    t.key(Modifiers::NONE, Key::Delete);
+    assert!(t.sees("one small step for man.") && !t.sees("mankind"));
+    t.key(Modifiers::COMMAND, Key::Z);
+    // the next file has none, and nobody asked for them
+    t.load("talk.wav", 8);
+    t.click("on its own");
+    assert!(t.sees("talk.wav") && !t.sees("one small step") && !t.sees("write it down"));
+
+    let mut t = Test::new();
+    t.click("try it with a video");
+    let before = t.seconds();
+    assert!(t.sees("in my left hand, I have a feather") && t.doc().film.is_some());
+    t.click("cut out 5 ums");
+    assert!(before - t.seconds() > 1.0 && t.sees("one of the reasons we got here today"));
 }
 
 #[test]

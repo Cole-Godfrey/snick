@@ -33,6 +33,9 @@ for (const kind of [chromium, firefox, webkit]) {
     await look("1-start");
     await page.mouse.click(590, 559);
     await page.waitForTimeout(2500);
+    // its words would be in the way
+    await page.keyboard.press("w");
+    await page.waitForTimeout(500);
     await page.keyboard.press("Space");
     await page.waitForTimeout(2500);
     await look("2-playing");
@@ -80,8 +83,8 @@ for (const kind of [chromium, firefox, webkit]) {
     const saved = await video;
     console.log(name, "saved", saved.suggestedFilename(), statSync(await saved.path()).size, "bytes");
 
-    // write down what is said, cut a few words out and save the rest as subtitles
-    await page.keyboard.press("w");
+    // the words are there already, so it writes them down again, and then a few get cut out
+    await page.mouse.click(1104, 372);
     await page.waitForTimeout(800);
     await look("9-words-asking");
     const since = Date.now();

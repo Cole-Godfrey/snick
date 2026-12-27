@@ -1,6 +1,6 @@
 # snick
 
-a small audio editor for mac, linux, windows and the browser. you can [try it in a tab](https://cole-godfrey.github.io/snick/) first, nothing gets uploaded.
+a small audio editor for mac, linux, windows and the browser. you can [try it in a tab](https://cole-godfrey.github.io/snick/) first, with a video from the moon or your own. nothing gets uploaded.
 
 it can write down what's said, and when you delete words from that text they're gone from the sound. one click cuts out the ums. videos work too. their picture is cut along with the sound and doesn't get encoded again, so an hour of video is done in about ten seconds on my mac and looks the same as before.
 
@@ -86,4 +86,4 @@ to build it, run `cargo run --release`, or `trunk serve --release` for the brows
 
 ## license
 
-mit. the parts it's made of are listed in `licenses.txt` in every download. the demo is david scott with a hammer and a feather on the moon in 1971, and the sample in the app is neil armstrong. both are from nasa. the part that finds where words begin and end learned that from [librispeech](https://www.openslr.org/12), and where ums do from the [ami meetings](https://groups.inf.ed.ac.uk/ami/corpus/) (both cc by 4.0).
+mit. the parts it's made of are listed in `licenses.txt` in every download. the two samples in the app were recorded on the moon and are from nasa. one is neil armstrong in 1969, the other is david scott with a hammer and a feather in 1971, who is also in the demo. the part that finds where words begin and end learned that from [librispeech](https://www.openslr.org/12), and where ums do from the [ami meetings](https://groups.inf.ed.ac.uk/ami/corpus/) (both cc by 4.0).
